@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from functools import lru_cache
 import sys
 from pathlib import Path
 
@@ -133,6 +134,28 @@ if (i@hit) @P = p;
 
 
 def assemble(root, part):
+    if part.chair:
+        first, x, y, stroke = part.chair
+        if first:
+            table = machining(root, part.parts[:first], "", "OUT_FITTING")
+            seat = machining(root, part.parts[first:], "chair_", "OUT_CHAIR")
+        else:
+            seat = machining(root, part.parts, "", "OUT_FITTING")
+        marks = hou.Geometry()
+        for lateral in (-x, x):
+            marks.createPoint().setPosition(
+                (lateral * 0.001, y * 0.001, part.depth * 0.001)
+            )
+        project_grips(
+            add_stash(root, "backrest_marks", marks), seat, "find_backrest", "OUT_REST"
+        )
+        pull = seat.createOutputNode("xform", "preview_pull")
+        pull.parm("tz").setExpression(f"{stroke}*0.0005*(1-cos(180*$T))")
+        layout = root.createNode("merge", "CHAIR_PREVIEW")
+        if first:
+            layout.setNextInput(table)
+        layout.setNextInput(pull)
+        return layout
     shell = machining(root, part.parts[: part.wall], "", "OUT_FITTING")
     if part.wall is not None:
         wall = machining(root, part.parts[part.wall :], "wall_", "OUT_WALL")
@@ -444,6 +467,20 @@ def extract(node, drawing, frame=None):
         vertices.extend(local)
 
     append_mesh("OUT_FITTING")
+    chair = None
+    if drawing.chair:
+        grips = read("OUT_REST").points()
+        if len(grips) != 2 or not all(p.attribValue("hit") for p in grips):
+            raise ValueError(f"Missed the backrest in {drawing.name}")
+        separate = drawing.chair[0] != 0
+        chair = {
+            "vertex": len(vertices) if separate else 0,
+            "triangle": len(indices) if separate else 0,
+            "pull": drawing.chair[3],
+            "grips": [position(p) for p in grips],
+        }
+        if separate:
+            append_mesh("OUT_CHAIR")
     wall = None
     if drawing.wall is not None:
         wall = {"vertex": len(vertices), "triangle": len(indices)}
@@ -525,6 +562,8 @@ def extract(node, drawing, frame=None):
     if contact and contact[0] == "stand":
         (mark,) = read("OUT_ENTRY").points()
         info["sill"] = [round(v) for v in mark.attribValue("sill_mm")]
+    if chair:
+        info["chair"] = chair
     if wall:
         info["wall"] = wall
     if drive:
@@ -563,19 +602,25 @@ def extract(node, drawing, frame=None):
 
 def check_travel(root, drawing, info, data):
     """Match the animated guide to the exact runtime travel, in metres."""
-    slide = info["slide"]
-    travel = (0, slide["rise"], slide["extension"])
+    if "chair" in info:
+        part = "OUT_CHAIR" if drawing.chair[0] else "OUT_FITTING"
+        guide, scene = "preview_pull", "CHAIR_PREVIEW"
+        travel = (0, 0, info["chair"]["pull"])
+    else:
+        part, guide, scene = "OUT_PANEL", "preview_slide", "PANEL_PREVIEW"
+        slide = info["slide"]
+        travel = (0, slide["rise"], slide["extension"])
     # Sample the guide at fixed times without moving the artist's playhead.
-    shut = geometry(root, "OUT_PANEL").pointFloatAttribValues("P")
+    shut = geometry(root, part).pointFloatAttribValues("P")
     worst = 0.0
     for t, amount in [(0, 0.0), (0.5, 0.5), (1, 1.0), (1.5, 0.5), (2, 0.0)]:
         frame = hou.timeToFrame(t)
-        live = geometry(root, "preview_slide", frame).pointFloatAttribValues("P")
+        live = geometry(root, guide, frame).pointFloatAttribValues("P")
         error = max(
             abs(a - b - d * amount * 0.001)
             for a, b, d in zip(live, shut, travel * (len(shut) // 3), strict=True)
         )
-        if error > 1e-5 or not geometry(root, "PANEL_PREVIEW", frame).pointCount():
+        if error > 1e-5 or not geometry(root, scene, frame).pointCount():
             raise ValueError(f"Guide drifts by {error} m in {drawing.name}")
         worst = max(worst, error)
         if extract(root, drawing, frame) != (info, data):
@@ -593,7 +638,7 @@ def compile_kit(drawings, reused, *, inspect=validate):
         if root is None:
             raise ValueError(f"Missing fitting {drawing.name}")
         info, data = extract(root, drawing)
-        if "slide" in info:
+        if "slide" in info or "chair" in info:
             check_travel(root, drawing, info, data)
         return info, data
 
@@ -614,6 +659,12 @@ def publish(out, result, verify):
 _live = ValidationSession()
 
 
+@lru_cache(maxsize=1)
+def _live_drawings(factory):
+    """The loaded recipe is constant while editing nodes in a live scene."""
+    return tuple(factory())
+
+
 def export_selected(out, *, verify=False):
     """Export the live selection to an explicit draft, without reloading the scene."""
     if not IN_HOUDINI:
@@ -629,7 +680,7 @@ def export_selected(out, *, verify=False):
         raise ValueError("Select a fitting or one of its nodes")
 
     out = Path(out).expanduser().resolve()
-    drawings = catalogue()
+    drawings = _live_drawings(catalogue)
     names = [d.name for d in drawings]
     reused = batch.reuse_others(out, names, selected)
     result = compile_kit(drawings, reused, inspect=_live.validate)

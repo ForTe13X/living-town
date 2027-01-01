@@ -91,12 +91,14 @@ belong to the same object. It leaves the scene, selection and playhead
 in place. Empty, unrelated or unknown selections fail before publication.
 Use `workshop.export_selected(draft, verify=True)` to compare without writing.
 
-The live session remembers one fully checked kit. It compares each model's
-metadata and mesh bytes and rechecks edits, including changes on disk.
-A different drawing or finish schedule invalidates every entry. The three
-pull-out bed parts are always checked together. The session holds this
-information in memory only. Run the complete command-line verification
-before publishing from the drawings or a complete scene.
+The live session keeps the loaded catalogue and the last fully checked
+kit in memory. It reads the current selection and draft on every export.
+Changes to the measurement plan, light assignments or finishes invalidate
+all checks. A change to the metadata or mesh of any pull-out bed component
+rechecks the complete three-part sweep. Edits elsewhere skip that sweep.
+If you edit the Python recipes, reload the edited modules and `workshop`
+to pick up the new drawings. Run command-line verification before
+publishing a complete scene or kit.
 
 ## Play the draft
 
@@ -311,6 +313,15 @@ centre sits 295 mm from the centre of its table cell toward the chair.
 Its entire mesh must stay within one quarter of the round top and clear
 both ends of the trestle. The plate uses that chair's meal, so the other
 settings can remain empty. The compact table carries its own setting.
+In the combined models, finish the table before calling `place_chair`.
+Houdini keeps the fixed faces in `OUT_FITTING` and the chair in
+`OUT_CHAIR`. For a standalone chair, the entire fitting moves. Scrub
+`CHAIR_PREVIEW` to check the pull along local +Z. `OUT_REST` holds the two
+contact points projected onto the backrest. Each grip must touch the
+finished wood with clearance behind it. The cook checks the full stroke,
+the fixed tableware and the cushion independently. The preview and the
+game read the same travel distance in millimetres.
+
 
 The padded board in `lap_tray` takes a detachable `place_setting`. Keep
 the 318 × 262 mm footprint supported by the inset and clear of the rim,

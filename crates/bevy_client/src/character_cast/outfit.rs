@@ -160,6 +160,20 @@ impl Pattern {
         }
     }
 
+    // The waistband and pockets stay hidden under a closed coat.
+    pub fn panel(self) -> Option<crate::character_registry::Panel> {
+        if matches!(
+            self.layer,
+            Layer::Bottom {
+                cover: Cover::Hip | Cover::Long,
+                ..
+            }
+        ) {
+            return None;
+        }
+        crate::character_registry::Panel::for_slot(self.index)
+    }
+
     fn flowing(self) -> bool {
         self.near
             && is_flowing_ogc_mesh_idx(self.index)
@@ -204,6 +218,12 @@ impl Pattern {
     pub fn prepare(self, raw: &Mesh, footwear: Option<&Mesh>) -> (Mesh, Option<OgcClothMeshData>) {
         let (inflate, band, collar, lumbar) = self.clearance();
         let mut cloth = raw.clone();
+        // Mark the uncut pattern. Fitting the cuff adds vertices and
+        // interpolates both the weave and the stitching along each cut.
+        let panel = self.panel();
+        if let Some(panel) = panel {
+            panel.bind(self.index, &mut cloth);
+        }
         let flowing = self.flowing();
         if !flowing {
             cloth.remove_attribute(Mesh::ATTRIBUTE_COLOR);
@@ -275,8 +295,8 @@ impl Pattern {
         } else if !matches!(self.layer, Layer::Hair { .. }) {
             bake_garment_tailoring_ao_colors(&mut cloth, self.index);
         }
-        if let Some(front) = crate::character_registry::Front::for_slot(self.index) {
-            front.bind(self.index, raw, &mut cloth);
+        if let Some(panel) = panel {
+            panel.tint(self.index, raw, &mut cloth);
         }
         if self.layer != Layer::Shoe {
             cloth.remove_attribute(Mesh::ATTRIBUTE_TANGENT);
@@ -509,17 +529,27 @@ mod tests {
     }
 
     #[test]
-    fn the_closure_stays_on_the_chest_on_both_exports() {
+    fn seams_stay_on_their_own_side_on_both_exports() {
         for near in [true, false] {
             let rig = load(near);
-            for slot in [2, 7, 8, 25, 30, 31, 32] {
+            for slot in [
+                2, 3, 7, 8, 9, 11, 12, 14, 15, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+                32, 33, 35,
+            ] {
+                let trousers = (12..24).contains(&slot);
                 let mut spec = everyday();
                 spec.outer_layer_mesh_idx = (slot >= 24).then_some(slot);
                 if slot < 12 {
                     spec.inner_top_mesh_idx = slot;
+                } else if trousers {
+                    spec.bottom_mesh_idx = slot;
+                    spec.outer_layer_mesh_idx = Some(31);
+                    assert!(layer(&spec, near, false, slot).panel().is_none());
+                    spec.outer_layer_mesh_idx = None;
                 }
                 let raw = rig.mesh(slot);
-                let (part, _) = layer(&spec, near, false, slot).prepare(&raw, None);
+                let footwear = trousers.then(|| rig.mesh(spec.footwear_mesh_idx));
+                let (part, _) = layer(&spec, near, false, slot).prepare(&raw, footwear.as_ref());
                 let point = positions(&raw);
                 if slot >= 24 {
                     let mut seam = std::collections::HashMap::new();
@@ -530,9 +560,14 @@ mod tests {
                     }
                 }
                 let Some(Stream::Float32x2(uv)) = part.attribute(Mesh::ATTRIBUTE_UV_1) else {
-                    panic!("front placement")
+                    panic!("missing garment panel on slot {slot}, near={near}")
                 };
-                assert_eq!(uv.len(), point.len());
+                let point = positions(&part);
+                assert_eq!(
+                    uv.len(),
+                    point.len(),
+                    "incomplete panel on slot {slot}, near={near}"
+                );
                 let scale =
                     crate::character_registry::fabric_weave_for_garment_slot(slot).repetitions();
                 let indices = part
@@ -540,7 +575,8 @@ mod tests {
                     .expect("triangles")
                     .iter()
                     .collect::<Vec<_>>();
-                let mut hit = 0;
+                let mut hit = [0; 2];
+                let mut hips = [0; 2];
                 // Check the actual raster interpolation. The coarse model
                 // spans the centre of the back in a single triangle.
                 for tri in indices.chunks_exact(3) {
@@ -554,18 +590,53 @@ mod tests {
                         [0.33333334; 3],
                     ] {
                         let at = |axis: usize| blend(triangle.map(|i| uv[i][axis]), w) * scale;
-                        if (at(0) - 0.5).abs() < 0.04 && at(1) > 0.43 {
-                            let x = blend(triangle.map(|i| point[i][0]), w);
-                            let z = blend(triangle.map(|i| point[i][2]), w);
+                        let u = at(0);
+                        let v = at(1);
+                        let x = blend(triangle.map(|i| point[i][0]), w);
+                        let z = blend(triangle.map(|i| point[i][2]), w);
+                        let (front, rear) = if trousers {
+                            let y = blend(triangle.map(|i| point[i][1]), w);
+                            if (0.94..1.015).contains(&y)
+                                && x.abs() > 0.11
+                                && (z - 0.018).abs() < 0.042
+                            {
+                                assert!(
+                                    (0.76 + 0.32 * v - y).abs() < 0.016,
+                                    "side seam dropped the belt on {slot} at {x} {y} {z}"
+                                );
+                                hips[usize::from(x > 0.)] += 1;
+                            }
+                            (u > 0.945 && v > 0.24, u < 0.089 && v > 0.24)
+                        } else {
+                            let centre = (u - 0.5).abs();
+                            (
+                                centre < 0.04 && v > 0.43,
+                                centre < 0.10 && v > 0.070 && v < 0.20,
+                            )
+                        };
+                        if front || rear {
                             assert!(
-                                x.abs() < 0.032 && z > 0.04,
-                                "slot {slot} near {near} x={x} z={z}"
+                                if front {
+                                    x.abs() < 0.032 && z > 0.04
+                                } else {
+                                    x.abs() < 0.064 && z < -0.04
+                                },
+                                "slot {slot} near {near} x={x} z={z} v={v}"
                             );
-                            hit += 1;
+                            hit[usize::from(rear)] += 1;
                         }
                     }
                 }
-                assert!(hit > 0, "slot {slot} near {near} has no visible front");
+                assert!(
+                    hit.into_iter().all(|n| n > 0),
+                    "slot {slot} near {near} missing panel {hit:?}"
+                );
+                if trousers {
+                    assert!(
+                        hips.into_iter().all(|n| n > 0),
+                        "missing hip on slot {slot} near {near} {hips:?}"
+                    );
+                }
             }
         }
     }
@@ -598,10 +669,17 @@ mod tests {
                 let width = pattern.hip_half_width(&piece);
                 assert!((0.18..0.29).contains(&width));
                 let mut closest = f32::INFINITY;
-                for (blend, sprint) in [(0., 0.), (0.5, 0.5), (1., 0.), (1., 1.)] {
+                for (blend, sprint, turn) in [
+                    (0., 0., 0.),
+                    (0.5, 0.5, 0.),
+                    (1., 0., 0.),
+                    (1., 1., 0.),
+                    (1., 0., 1.),
+                    (1., 0., -1.),
+                ] {
                     for i in 0..if blend > 0. { 32 } else { 1 } {
                         let pose =
-                            PlayerCc0Pose::stride_sample(i as f32 / 32., blend, sprint, width);
+                            PlayerCc0Pose::turn_sample(i as f32 / 32., blend, sprint, width, turn);
                         let skin =
                             rig.evaluate(|role| evaluate_player_cc0_bone_char_rot(role, &pose, 0.));
                         let mut hands = deform(&body, &skin)
@@ -620,7 +698,7 @@ mod tests {
                         );
                         assert!(
                             gap > 0.001,
-                            "near={near} layer={index} width={width} blend={blend} sprint={sprint} phase={i}/32 gap={gap}"
+                            "near={near} layer={index} width={width} blend={blend} sprint={sprint} turn={turn} phase={i}/32 gap={gap}"
                         );
                         closest = closest.min(gap);
                     }

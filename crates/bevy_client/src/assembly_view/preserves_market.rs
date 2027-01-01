@@ -36,7 +36,7 @@ const JAR_POCKETS: [Vec3; PreservesMarket::SHELF_CAPACITY as usize] = [
 
 #[derive(Default)]
 pub(super) struct Models {
-    jar: Handle<WorldAsset>,
+    pub(super) jar: Handle<WorldAsset>,
     pub(super) tray: Handle<WorldAsset>,
 }
 
@@ -113,13 +113,13 @@ fn jar_count(container: &StockContainer) -> usize {
         .map_or(0, |stack| usize::from(stack.quantity))
 }
 
-pub(super) fn grip(world: &Sandbox, source: &StockContainer, item: ItemKind) -> Option<Vec3> {
+pub(super) fn jar_pocket(world: &Sandbox, source: &StockContainer, item: ItemKind) -> Option<Vec3> {
     let market = site(world, world.active_building_plan()?.id)?;
     if item != ItemKind::Preserves || !sale_stock(market, source.at) {
         return None;
     }
     let pocket = jar_count(source).checked_sub(1)?;
-    Some(*JAR_POCKETS.get(pocket)? + Vec3::Y * 0.105)
+    JAR_POCKETS.get(pocket).copied()
 }
 
 fn model(

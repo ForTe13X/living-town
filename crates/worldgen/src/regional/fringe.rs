@@ -72,7 +72,7 @@ impl FringeAtlas {
             anchor: Settlement,
             donors: Vec<BuildingLot>,
             routes: Vec<([u32; 2], Vec<Point>)>,
-            sites: Vec<(FringeSite, BuildingPlan)>,
+            sites: Vec<FringeSite>,
             bbox: Option<(Point, Point)>,
         }
         let prepared: Vec<Option<PlannedSettlement>> = world
@@ -118,7 +118,7 @@ impl FringeAtlas {
                         Some((road, path))
                     })
                     .collect();
-                let mut local = Self::default();
+                let mut local = Layout::default();
                 let mut bbox: Option<(Point, Point)> = None;
                 let mut remaining = donors.as_slice();
                 for (road, path) in &routes {
@@ -144,30 +144,21 @@ impl FringeAtlas {
                         break;
                     }
                 }
-                let sites: Vec<_> = local
-                    .sites
-                    .into_iter()
-                    .map(|site| {
-                        let mut plan = site.plan();
-                        crate::furnishing::seating::furnish(world.seed, world.version(), &mut plan);
-                        crate::furnishing::domestic::fit(world.seed, world.version(), &mut plan);
-                        (site, plan)
-                    })
-                    .collect();
                 Some(PlannedSettlement {
                     anchor,
                     donors,
                     routes,
-                    sites,
+                    sites: local.sites,
                     bbox,
                 })
             })
             .collect();
 
+        let mut accepted = Layout::default();
         for entry in prepared.into_iter().flatten() {
             let overlaps_earlier = entry.bbox.is_some_and(|(lo, hi)| {
                 let pad = MIN_CLUSTER_CLEARANCE as i32 + 800;
-                atlas.sites.iter().any(|existing| {
+                accepted.sites.iter().any(|existing| {
                     existing.cluster.x >= lo.x - pad
                         && existing.cluster.x <= hi.x + pad
                         && existing.cluster.y >= lo.y - pad
@@ -175,13 +166,12 @@ impl FringeAtlas {
                 })
             });
             if !overlaps_earlier {
-                for (site, plan) in entry.sites {
-                    atlas.insert_furnished(site, plan, world.version());
-                }
+                accepted.sites.extend(entry.sites);
             } else {
                 let mut remaining = entry.donors.as_slice();
                 for (road, path) in &entry.routes {
-                    let placed = atlas.along_approach(world, entry.anchor, *road, path, remaining);
+                    let placed =
+                        accepted.along_approach(world, entry.anchor, *road, path, remaining);
                     remaining = &remaining[placed..];
                     if remaining.len() < 2 {
                         break;
@@ -189,9 +179,33 @@ impl FringeAtlas {
                 }
             }
         }
+        // Only final parcels need plans, fixtures and a chunk index. Indexed
+        // parallel collection preserves settlement, approach and door order.
+        let furnished: Vec<_> = accepted
+            .sites
+            .into_par_iter()
+            .map(|site| {
+                let mut plan = site.plan();
+                crate::furnishing::seating::furnish(world.seed, world.version(), &mut plan);
+                crate::furnishing::domestic::fit(world.seed, world.version(), &mut plan);
+                (site, plan)
+            })
+            .collect();
+        for (site, plan) in furnished {
+            atlas.insert_furnished(site, plan, world.version());
+        }
         atlas
     }
+}
 
+/// Cluster spacing and parcel overlap depend only on occupied land.
+/// A speculative layout must not need a second furnished atlas.
+#[derive(Default)]
+struct Layout {
+    sites: Vec<FringeSite>,
+}
+
+impl Layout {
     fn along_approach(
         &mut self,
         world: &RegionalWorld,
@@ -266,7 +280,7 @@ impl FringeAtlas {
                         } else {
                             site
                         };
-                        self.insert(site, world.seed, world.version());
+                        self.sites.push(site);
                     }
                     break;
                 }
@@ -328,14 +342,9 @@ impl FringeAtlas {
         }
         fits_ground(world, site).then_some(site)
     }
+}
 
-    fn insert(&mut self, site: FringeSite, seed: u64, version: u32) {
-        let mut plan = site.plan();
-        crate::furnishing::seating::furnish(seed, version, &mut plan);
-        crate::furnishing::domestic::fit(seed, version, &mut plan);
-        self.insert_furnished(site, plan, version);
-    }
-
+impl FringeAtlas {
     fn insert_furnished(&mut self, site: FringeSite, plan: BuildingPlan, version: u32) {
         let index = self.sites.len();
         self.sites.push(site);
@@ -516,21 +525,24 @@ fn bounds_overlap(left: FringeSite, right: FringeSite) -> bool {
 }
 
 fn fits_ground(world: &RegionalWorld, site: FringeSite) -> bool {
-    let Some(access) = world.atlas.sample(site.access) else {
+    let Some(access) = world
+        .atlas
+        .land_at(site.access)
+        .and_then(|g| g.dry_rural_sample())
+    else {
         return false;
     };
-    if access.settlement.is_some() || !world.atlas.is_dry_ground(site.access) {
-        return false;
-    }
     let mut low = access.elevation_m;
     let mut high = access.elevation_m;
     for (point, _) in site.tiles() {
-        let Some(at) = world.atlas.sample(point) else {
+        let Some(at) = world
+            .atlas
+            .land_at(point)
+            .and_then(|g| g.dry_rural_sample())
+        else {
             return false;
         };
-        if at.settlement.is_some()
-            || !world.atlas.is_dry_ground(point)
-            || world.site_tile(point, at.elevation_m).is_some()
+        if world.site_tile(point, at.elevation_m).is_some()
             || world
                 .farmsteads
                 .as_ref()

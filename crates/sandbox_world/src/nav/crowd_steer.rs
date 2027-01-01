@@ -12,6 +12,9 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use worldgen::{Point, regional::nav_topology::CrosswalkZone2D, storeys::StoreyPosition};
 
+mod open_ground;
+pub(crate) use open_ground::step_open_ground;
+
 // Keep historical import paths working for downstream callers.
 pub use super::parking::{CarAppearance, ParkedVehicle, ParkingBay, ParkingLedger, VehicleKind};
 
@@ -379,6 +382,25 @@ impl CrowdSteerScratch {
         self.desired_keys[index] != 0 && self.moved_epoch[index] != self.epoch
     }
 
+    fn begin_proposals(&mut self, count: usize) {
+        if self.home_occ_slot.len() < count {
+            self.home_occ_slot.resize(count, 0);
+        }
+        if self.desired_keys.len() < count {
+            self.desired_keys.resize(count, 0);
+        }
+        if self.moved_epoch.len() < count {
+            self.moved_epoch.resize(count, 0);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.moved_epoch.fill(0);
+            self.epoch = 1;
+        }
+        self.active_movers.clear();
+        self.next_movers.clear();
+    }
+
     /// Claim only after validating a move. A claim is not an occupant, so
     /// the remaining walkers see the unchanged start-of-minute positions.
     #[inline(always)]
@@ -391,6 +413,11 @@ impl CrowdSteerScratch {
     fn propose_at(&mut self, idx: usize, wait: u8, key: u64, slot: usize) {
         self.desired_keys[idx] = key;
         self.active_movers.push(idx as u32);
+        self.claim(idx, wait, key, slot);
+    }
+
+    #[inline(always)]
+    fn claim(&mut self, idx: usize, wait: u8, key: u64, slot: usize) {
         let cell = &mut self.tile_occ.slots[slot];
         if cell.state == 0 {
             self.next_movers.push(slot as u32);
@@ -402,6 +429,21 @@ impl CrowdSteerScratch {
             cell.key = key;
             cell.first = idx as u16;
             cell.state = cell.count() | priority;
+        }
+    }
+
+    fn advance_free(&mut self, agents: &mut [AgentKinematic]) {
+        if self.active_movers.len() == agents.len() {
+            for (k, &key) in agents.iter_mut().zip(&self.desired_keys) {
+                apply_move(k, unpack_storey_occ_key(key));
+            }
+            self.moved_epoch[..agents.len()].fill(self.epoch);
+        } else {
+            for &slot in &self.active_movers {
+                let i = slot as usize;
+                apply_move(&mut agents[i], unpack_storey_occ_key(self.desired_keys[i]));
+                self.moved_epoch[i] = self.epoch;
+            }
         }
     }
 
@@ -443,8 +485,12 @@ impl CrowdSteerScratch {
                 self.next_movers.push(from);
             }
         }
-        self.active_movers
-            .retain(|&id| self.moved_epoch[id as usize] != self.epoch);
+        if n == self.active_movers.len() {
+            self.active_movers.clear();
+        } else {
+            self.active_movers
+                .retain(|&id| self.moved_epoch[id as usize] != self.epoch);
+        }
         n
     }
 
@@ -628,6 +674,24 @@ where
     )
 }
 
+/// First and second choices among the two progress directions. Equal
+/// scores see N,E,S,W on the first try, then W,N,E,S on the next.
+#[inline(always)]
+fn diagonal_steps(here: Point, dx: i32, dy: i32, wait: u8) -> (Point, Point) {
+    let y_first = if wait == 0 {
+        dy < 0 || dx < 0
+    } else {
+        dy < 0 && dx > 0
+    };
+    let x_step = Point::new(here.x + dx.signum(), here.y);
+    let y_step = Point::new(here.x, here.y + dy.signum());
+    if y_first {
+        (y_step, x_step)
+    } else {
+        (x_step, y_step)
+    }
+}
+
 /// A door can be on a partition between two rooms. Its persistent anchor
 /// need not be the destination tile, especially on double doors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -659,7 +723,7 @@ pub(crate) fn step_resident_movements(
     mut can_traverse: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
     mut doorway: impl FnMut(StoreyPosition, StoreyPosition) -> Option<DoorState>,
     mut open_door: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
-    mut close_door: impl FnMut(StoreyPosition),
+    close_door: impl FnMut(StoreyPosition),
 ) -> CrowdStepStats {
     debug_assert!(
         slots
@@ -707,23 +771,7 @@ pub(crate) fn step_resident_movements(
     });
 
     scratch.tile_occ.prepare(count);
-    if scratch.home_occ_slot.len() < count {
-        scratch.home_occ_slot.resize(count, 0);
-    }
-    if scratch.desired_keys.len() < count {
-        scratch.desired_keys.resize(count, 0);
-    }
-    if scratch.moved_epoch.len() < count {
-        scratch.moved_epoch.resize(count, 0);
-    }
-    scratch.epoch = scratch.epoch.wrapping_add(1);
-    if scratch.epoch == 0 {
-        scratch.moved_epoch.fill(0);
-        scratch.epoch = 1;
-    }
-    let epoch = scratch.epoch;
-    scratch.active_movers.clear();
-    scratch.next_movers.clear();
+    scratch.begin_proposals(count);
 
     for (idx, k) in kinematics.iter().enumerate() {
         if k.flags & FLAG_ALIVE != 0 {
@@ -808,24 +856,7 @@ pub(crate) fn step_resident_movements(
                     }
                 }
             } else {
-                // Diagonal goal (`dx != 0 && dy != 0`): exactly two progress directions (`md_next == md_here - 1`),
-                // ordered by `((dir + blocked_ticks) & 3)` matching `sort4_candidates`.
-                let (dy_dir, dy_pt) = if dy < 0 {
-                    (0_usize, Point::new(here.x, here.y - 1))
-                } else {
-                    (2_usize, Point::new(here.x, here.y + 1))
-                };
-                let (dx_dir, dx_pt) = if dx > 0 {
-                    (1_usize, Point::new(here.x + 1, here.y))
-                } else {
-                    (3_usize, Point::new(here.x - 1, here.y))
-                };
-                let rot = usize::from(k.blocked_ticks);
-                let (p1, p2) = if ((dy_dir + rot) & 3) <= ((dx_dir + rot) & 3) {
-                    (dy_pt, dx_pt)
-                } else {
-                    (dx_pt, dy_pt)
-                };
+                let (p1, p2) = diagonal_steps(here, dx, dy, k.blocked_ticks);
                 let pos1 = StoreyPosition {
                     point: p1,
                     level: k.level,
@@ -980,7 +1011,48 @@ pub(crate) fn step_resident_movements(
             k.blocked_ticks = k.blocked_ticks.saturating_add(1);
         }
     }
+    resolve_claims(
+        kinematics,
+        doors,
+        vehicle_tiles,
+        scratch,
+        controlled,
+        actor,
+        route,
+        can_traverse,
+        doorway,
+        close_door,
+        stats,
+    )
+}
 
+/// Both the full terrain pass and the open ground pass hand their
+/// unresolved proposals to the same queues in the same resident order.
+#[allow(clippy::too_many_arguments)]
+fn resolve_claims(
+    kinematics: &mut [AgentKinematic],
+    doors: &mut DoorwayQueueManager,
+    vehicle_tiles: &[Point],
+    scratch: &mut CrowdSteerScratch,
+    controlled: Option<AgentId>,
+    actor: impl Fn(usize) -> AgentId,
+    route: impl Fn(AgentId) -> Option<RouteEdge>,
+    mut can_traverse: impl FnMut(AgentId, StoreyPosition, StoreyPosition) -> bool,
+    mut doorway: impl FnMut(StoreyPosition, StoreyPosition) -> Option<DoorState>,
+    mut close_door: impl FnMut(StoreyPosition),
+    mut stats: CrowdStepStats,
+) -> CrowdStepStats {
+    let epoch = scratch.epoch;
+    let has_vehicles = !vehicle_tiles.is_empty();
+    // Each distinct vacancy was pushed once, and every proposer
+    // chose exactly one tile. Equal counts rule out ties, followers
+    // and swaps. With no door timers awaiting occupancy we can
+    // apply these moves directly and discard the old grid.
+    if doors.queues.is_empty() && scratch.next_movers.len() == scratch.active_movers.len() {
+        scratch.advance_free(kinematics);
+        stats.moves += scratch.active_movers.len();
+        return stats;
+    }
     // Propagate each available space once through its waiting line.
     stats.moves += scratch.advance_lines(kinematics, |i, from, to| {
         doors.release_crossing(actor(i), from, to, &mut doorway);
@@ -1316,21 +1388,39 @@ mod tests {
                 if reverse {
                     line.reverse();
                 }
-                let stats = step_resident_movements(
-                    &mut line,
-                    None,
-                    &mut DoorwayQueueManager::default(),
-                    &[],
-                    &mut scratch,
-                    None,
-                    |_| None,
-                    |_, _, _| true,
-                    |_, _| None,
-                    |_, _, _| false,
-                    |_| {},
-                );
+                let mut step = |line: &mut [AgentKinematic]| {
+                    step_resident_movements(
+                        line,
+                        None,
+                        &mut DoorwayQueueManager::default(),
+                        &[],
+                        &mut scratch,
+                        None,
+                        |_| None,
+                        |_, _, _| true,
+                        |_, _| None,
+                        |_, _, _| false,
+                        |_| {},
+                    )
+                };
+                let stats = step(&mut line);
                 assert_eq!(stats.moves, count as usize, "{count} {level} {reverse}");
                 assert!(line.iter().all(|k| k.pos_x == k.goal_x && k.level == level));
+
+                // Fan out into empty cells. Then move only alternating
+                // residents, reusing the same buffers after a crowded step.
+                for (i, k) in line.iter_mut().enumerate() {
+                    k.goal_y += if i % 2 == 0 { 1 } else { -1 };
+                }
+                assert_eq!(step(&mut line).moves, line.len());
+                for k in line.iter_mut().step_by(2) {
+                    k.goal_y += 1;
+                }
+                assert_eq!(step(&mut line).moves, line.len().div_ceil(2));
+                for (i, k) in line.iter().enumerate() {
+                    assert_eq!((k.pos_y, k.level), (k.goal_y, level));
+                    assert!(!scratch.waiting_for_space(i));
+                }
                 assert_eq!(scratch.heap_capacity_bytes(), bytes);
             }
         }

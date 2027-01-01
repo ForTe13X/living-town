@@ -8,7 +8,7 @@ use worldgen::{
 
 #[test]
 fn estate_routes_and_building_ownership_project_across_signed_chunks() {
-    let world = RegionalWorld::new(731).unwrap();
+    let world = super::surveys::current(731);
     let earlier = RegionalWorld::with_version(731, PUBLIC_COURT_REGION_GENERATOR_VERSION).unwrap();
     let industry_epoch =
         RegionalWorld::with_version(731, worldgen::regional::INDUSTRY_REGION_GENERATOR_VERSION)

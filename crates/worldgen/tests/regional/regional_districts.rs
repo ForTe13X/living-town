@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use worldgen::{
-    BuildingKind, CHUNK_SIZE, ChunkCoord, Feature, Point, Terrain,
-    regional::{RegionalWorld, ShopAccessKind},
+    BuildingKind, CHUNK_SIZE, ChunkCoord, Feature, Point, Terrain, regional::ShopAccessKind,
 };
 
 #[test]
 fn district_tiles_match_plans_and_absolute_queries() {
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).expect("a serviced district near the metro anchor");
+        let world = super::surveys::current(seed);
         let center = world.spawn().chunk();
         let coords: Vec<_> = (-2..=2)
             .flat_map(|dy| (-2..=2).map(move |dx| ChunkCoord::new(center.x + dx, center.y + dy)))
@@ -126,7 +125,7 @@ fn district_tiles_match_plans_and_absolute_queries() {
 
 #[test]
 fn county_roads_and_crossings_use_the_same_chunk_projection() {
-    let world = RegionalWorld::new(731).unwrap();
+    let world = super::surveys::current(731);
     let atlas = world.atlas();
     let mut surfaces = [None, None];
     for segment in atlas.county_segments() {

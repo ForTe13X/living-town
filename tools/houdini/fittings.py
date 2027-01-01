@@ -523,6 +523,7 @@ def bar():
 
 def place_chair(m, z, domestic):
     """The seat faces local -Z. Its contact travels with the actual cushion."""
+    m.chair = (len(m.parts), 151, 820, 380)
     m.contact = ("sit", 0, 498, z - 26, 2)
     for x in (-193, 193):
         for t in (-132, 154):
@@ -604,7 +605,6 @@ def lap_tray():
 
 def table(domestic=False):
     m = Drawing("breakfast_table" if domestic else "dining", 870, 1110)
-    place_chair(m, 310, domestic)
     m.pads.append(("food", 33, -109, 72))
     m.turned(
         "pedestal",
@@ -644,6 +644,7 @@ def table(domestic=False):
         m.turned("holder", "coat", (138, 772, -403), [(0, 63), (160, 41)], 8)
         m.box("menu", "paper", (138, 993, -403), (163, 194, 21), 6)
         m.box("motif", "band", (138, 1024, -390), (58, 58, 6), roll=45)
+    place_chair(m, 310, domestic)
     return m
 
 

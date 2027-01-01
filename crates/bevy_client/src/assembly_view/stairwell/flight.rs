@@ -129,7 +129,7 @@ impl Flight {
     pub(crate) fn surface(&self) -> Surface {
         match self.layout {
             Layout::Straight(_, BuildingKind::Motel) => Surface::Paved,
-            _ => Surface::Wood,
+            _ => Surface::TimberStair,
         }
     }
 

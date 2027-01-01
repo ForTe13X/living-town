@@ -2414,7 +2414,13 @@ impl Sandbox {
             return None;
         }
         if level != 0 {
-            return self.signed_edge_at(from, to, level);
+            return self.terrain_lookup.edge(
+                from,
+                to,
+                level,
+                self.pinned_legacy_building(),
+                || self.signed_edge_at(from, to, level),
+            );
         }
         // An occupied building supplies both its interior partitions and its exterior boundaries.
         if let Some(floor) = self.active_interior().and_then(|p| p.floor(level))
@@ -2441,12 +2447,16 @@ impl Sandbox {
         {
             return None;
         }
-        region
-            .hall_hotel_edge_between(from, to, level)
-            .or_else(|| region.hotel_edge_between(from, to, level))
-            .or_else(|| region.motel_edge_between(from, to, level))
-            .or_else(|| region.studio_edge_between(from, to, level))
-            .or_else(|| region.compact_edge_between(from, to, level))
+        // Only parcel geometry reaches this fallback. Live interior
+        // edges, platforms and the terrain test stay outside the cache.
+        self.terrain_lookup.edge(from, to, level, None, || {
+            region
+                .hall_hotel_edge_between(from, to, level)
+                .or_else(|| region.hotel_edge_between(from, to, level))
+                .or_else(|| region.motel_edge_between(from, to, level))
+                .or_else(|| region.studio_edge_between(from, to, level))
+                .or_else(|| region.compact_edge_between(from, to, level))
+        })
     }
 
     fn generated_private_lock(&self, at: StoreyPosition) -> Option<(Point, bool)> {
@@ -2492,10 +2502,12 @@ impl Sandbox {
             }) {
                 private_latch(b, at)
             } else {
-                region
-                    .buildings_in_chunk(at.point.chunk())
-                    .iter()
-                    .find_map(|building| private_latch(building, at))
+                self.terrain_lookup.remote_latch(at, || {
+                    region
+                        .buildings_in_chunk(at.point.chunk())
+                        .iter()
+                        .find_map(|building| private_latch(building, at))
+                })
             };
             if let Some(inside) = inside {
                 return Some((inside, false));

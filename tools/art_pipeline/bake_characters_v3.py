@@ -2156,7 +2156,7 @@ def refit_wardrobe(path: Path, lod: int, *, hair_only=False) -> dict[str, int | 
                     fit_sleeve(fields, elbow, wrist)
                 idx = prim["indices"]
                 triangles = read_accessor(doc, data, idx)
-                stitch_panels(fields, triangles)
+                fields, triangles = stitch_panels(fields, triangles)
                 fitted, faces = refine_shoulders(fields, triangles, membership)
                 changes.update({attrs[k]: array for k, array in fitted.items()})
                 changes[idx] = faces

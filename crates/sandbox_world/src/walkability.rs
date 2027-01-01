@@ -122,6 +122,12 @@ impl Sandbox {
         if let Some(passable) = region.deck_step(from, to) {
             return passable;
         }
+        // The older regional surface has no slope or flood veto. Its bridge
+        // transitions lead either to dry terrain or to a supported span,
+        // which have the same grade result. Deck links above still apply.
+        if !region.features().pcg_v2 {
+            return true;
+        }
         let from_tile = self.tile(from);
         let to_tile = self.tile(to);
         // The fitted deck query above covers the entire modern crossing,
@@ -138,12 +144,7 @@ impl Sandbox {
         let from_bridged = from_tile.terrain == Terrain::Bridge || from_bridge.is_some();
         let to_bridged = to_tile.terrain == Terrain::Bridge || to_bridge.is_some();
 
-        let pcg_v2 = region.features().pcg_v2;
-        let to_flooded = if pcg_v2 {
-            region.water_table_depth_cm(to) <= 0
-        } else {
-            to_tile.terrain == Terrain::Water
-        };
+        let to_flooded = region.water_table_depth_cm(to) <= 0;
 
         // Crossing along a bridge deck (trunk or rural county).
         if from_bridged && to_bridged {
@@ -172,12 +173,6 @@ impl Sandbox {
             if ramp_or_road && from_tile.terrain != Terrain::Water {
                 return evaluate_step_grade(0, 0, TerrainStepKind::Bridge, to_flooded, true);
             }
-        }
-
-        // Preserve exact v215 baseline walkability parity (v215 has legacy 43 m floodplain
-        // steps in `elevation()`).
-        if !pcg_v2 {
-            return true;
         }
 
         // In v300+, flooded / surface-water-table cells block walking unless bridged.

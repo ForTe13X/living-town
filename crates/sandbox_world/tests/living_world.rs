@@ -857,6 +857,31 @@ fn p5_6_seven_day_regional_soak_5000_agents() {
         median_hunger <= 70,
         "expected stable household hunger median <= 70 after 7 days, got {median_hunger}"
     );
+
+    // Reuse the mature population. Include a full day of movement
+    // history without running a second simulation.
+    let bytes = world.to_binary().expect("save a populated region");
+    assert_eq!(bytes, world.to_binary_serial().expect("serial save"));
+    let mut back = world.restore_matching_binary(&bytes).expect("same region");
+    assert_eq!(
+        back.total_saved_agent_count(),
+        world.total_saved_agent_count()
+    );
+    assert_eq!(
+        back.economy().accounts.sum_all_balances(),
+        world.economy().accounts.sum_all_balances()
+    );
+    // A remote resident can still be in a dormant block at this point.
+    back.materialize_all_lazy_chunks().expect("all districts");
+    assert_eq!(back.agents.len(), world.agents.len());
+    for slot in 0..world.agents.slot_len() {
+        let id = AgentId(slot as u32);
+        assert_eq!(
+            back.agents.trajectory_of(id),
+            world.agents.trajectory_of(id),
+            "trajectory in slot {slot}"
+        );
+    }
 }
 
 #[test]

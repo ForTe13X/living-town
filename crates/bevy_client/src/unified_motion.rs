@@ -634,7 +634,11 @@ impl ActorLocomotionState {
             self.was_moving = true;
             self.stop_settle_t_s = -1.0;
             let eff_v = self.speed_mps.min(3.30);
-            let d_phase = ((eff_v / stride_len) * dt).clamp(0.0, 0.35);
+            let nominal = ((eff_v / stride_len) * dt).clamp(0.0, 0.35);
+            let d_phase = self
+                .tracks
+                .step_phase(self.stride(true, hs), target_heading, nominal, dt)
+                .min(0.35);
             self.stride_phase = (self.stride_phase + d_phase).rem_euclid(1.0);
             self.cadence_steps_per_sec = (2.0 * eff_v / stride_len).clamp(0.0, 3.28);
             let blend_rate = (self.speed_mps / 0.24).clamp(4.0, 14.0);
@@ -847,6 +851,15 @@ impl ActorLocomotionState {
         self.gait_blend.clamp(0., 1.) * if moving { 1. } else { 0.25 }
     }
 
+    pub(crate) fn swing(&self, moving: bool) -> stride::SwingCycle {
+        self.tracks.swing(
+            self.stride_phase,
+            self.movement_weight(moving),
+            self.sprint_01,
+            self.speed_mps,
+        )
+    }
+
     fn phase_pair(&self) -> [f32; 2] {
         [
             self.stride_phase.rem_euclid(1.),
@@ -953,11 +966,7 @@ pub(crate) fn grounded_locomotion(
         }
     }
 
-    let shoulders = stride::Shoulders::at(
-        state.stride_phase,
-        stride::swing_weight(blend, state.speed_mps),
-        sp,
-    );
+    let shoulders = state.swing(is_moving).shoulders();
     let side = state.idle_weight_side.clamp(-1., 1.);
 
     // Keep anticipatory passage turns separate from the walking rhythm.
@@ -981,7 +990,8 @@ pub(crate) fn grounded_locomotion(
     let pelvis_pitch_lean = (dynamics_overlay.pitch_rad + sprint_lean * 0.65).clamp(-0.14, 0.24);
     let corner_bank =
         (-state.yaw_vel_rps * state.speed_mps.clamp(0.0, 6.0) * 0.024).clamp(-0.12, 0.12) * blend;
-    let pelvis = stride::Pelvis::at(state.stride_phase, sp, blend, side, corner_bank * 0.45);
+    let mut pelvis = stride::Pelvis::at(state.stride_phase, sp, blend, side, corner_bank * 0.45);
+    state.tracks.balance(&mut pelvis);
     let pelvis_roll = pelvis.roll;
     let pelvis_yaw = pelvis.yaw;
     let thorax_yaw = shoulders.yaw - pelvis_yaw + narrow_passage_shoulder_yaw;

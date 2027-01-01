@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -901,24 +902,45 @@ def _direct_path(path: Path) -> bool:
         return False  # Broken link, symlink loop or inaccessible parent.
 
 
+def _staged_files(local: Path):
+    """Avoid resolving every directory twice in trees of build and play evidence."""
+    if not _direct_path(local):
+        return
+    pending = [local]
+    cache, tmp = local / "cache", local / "tmp"
+    while pending:
+        base = pending.pop()
+        directories, candidates = [], []
+        try:
+            with os.scandir(base) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if name in {".git", ".worktrees"}:
+                            continue
+                        # Junctions can look like ordinary directories on Windows.
+                        if (os.name == "nt"
+                                and entry.stat(follow_symlinks=False).st_file_attributes
+                                & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                            continue
+                        directories.append(name)
+                    elif match := (_STAGED_MOVIE.fullmatch(name)
+                                   or (base == cache and _STAGED_CACHE.fullmatch(name))):
+                        candidates.append((name, 3600, int(match[1])))
+                    elif base == tmp and name.endswith(".tmp"):
+                        candidates.append((name, 86400, None))
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        pending.extend(base / d for d in sorted(directories, reverse=True))
+        for name, age, pid in sorted(candidates):
+            yield base / name, age, pid
+
+
 def _cleanup_candidates(repo: Path, windows_local: Path | None):
     """Yield individual generated files and minimum ages. Never recurse through junctions."""
-    local = repo / "local"
-    for folder, dirs, names in os.walk(local, followlinks=False):
-        base = Path(folder)
-        if not _direct_path(base):
-            dirs.clear()
-            continue
-        dirs[:] = sorted(d for d in dirs if d not in {".git", ".worktrees"}
-                         and _direct_path(base / d))
-        for name in sorted(names):
-            match = _STAGED_MOVIE.fullmatch(name)
-            if base == local / "cache":
-                match = match or _STAGED_CACHE.fullmatch(name)
-            if match:
-                yield base / name, 3600, int(match[1])
-            elif base == local / "tmp" and name.endswith(".tmp"):
-                yield base / name, 86400, None
+    yield from _staged_files(repo / "local")
 
     # This is the only module emitted by our optional Fortran build.
     for base in (repo, repo / "crates/art_baker", repo / "crates/art_baker/fortran"):

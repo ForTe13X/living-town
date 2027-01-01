@@ -2,8 +2,8 @@
 //! reflected. The resulting PCM is shared by live, HRTF and movie paths.
 use super::{Cue, Terrain, upsample_2x};
 
-/// Order in tools/art/bake_foley.py. The shoe alternates sides and weight
-/// independently. A change of floor does not restart either sequence.
+/// Order in tools/art/bake_foley.py. Foot, material and recorded take
+/// are distinct. The same recording can be placed under either shoe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Surface {
     Wood,
@@ -14,10 +14,12 @@ pub enum Surface {
     Carpet,
     Ceramic,
     Grass,
+    TimberStair,
+    Forest,
 }
 
 impl Surface {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Wood,
         Self::Paved,
         Self::Earth,
@@ -26,7 +28,34 @@ impl Surface {
         Self::Carpet,
         Self::Ceramic,
         Self::Grass,
+        Self::TimberStair,
+        Self::Forest,
     ];
+
+    const fn takes(self) -> u8 {
+        match self {
+            Self::Wood | Self::TimberStair | Self::Grass | Self::Forest => 8,
+            _ => 4,
+        }
+    }
+
+    const fn offset(index: usize) -> usize {
+        let (mut i, mut n) = (0, 0);
+        while i < index {
+            n += Self::ALL[i].takes() as usize;
+            i += 1;
+        }
+        n
+    }
+
+    // Side affects spatialization, never the PCM cache.
+    pub(super) fn sample_key(self, take: u8) -> Cue {
+        Cue::Step {
+            surface: self,
+            right: false,
+            take: take % self.takes(),
+        }
+    }
 
     pub(super) fn town(floor: crate::assembly_view::surfaces::Surface) -> Self {
         use crate::assembly_view::surfaces::Surface as Finish;
@@ -51,9 +80,8 @@ impl Surface {
             Some("Concrete") => Self::Paved,
             Some("Wood") => Self::Wood,
             _ if level != 0 || terrain == Terrain::Floor => Self::Wood,
-            _ if matches!(terrain, Terrain::Grass | Terrain::Forest | Terrain::Field) => {
-                Self::Grass
-            }
+            _ if terrain == Terrain::Forest => Self::Forest,
+            _ if matches!(terrain, Terrain::Grass | Terrain::Field) => Self::Grass,
             _ if matches!(
                 terrain,
                 Terrain::Pavement | Terrain::Road | Terrain::Bridge | Terrain::Rock
@@ -69,46 +97,84 @@ impl Surface {
         Cue::Step {
             surface: self,
             right,
-            second: false,
+            take: u8::from(right),
         }
     }
 }
 
 pub(super) fn steps() -> impl Iterator<Item = Cue> {
+    Surface::ALL
+        .into_iter()
+        .flat_map(|surface| (0..surface.takes()).map(move |take| surface.sample_key(take)))
+}
+
+pub(super) fn scuffs() -> impl Iterator<Item = Cue> {
     Surface::ALL.into_iter().flat_map(|surface| {
-        (0..4).map(move |slot| Cue::Step {
-            surface,
-            right: slot & 1 != 0,
-            second: slot & 2 != 0,
+        [false, true].into_iter().flat_map(move |alternate| {
+            [false, true].map(move |heel| Cue::Scuff {
+                surface,
+                heel,
+                alternate,
+            })
         })
     })
 }
 
 #[derive(Default)]
 pub(super) struct Footfalls {
+    played: [u32; Surface::ALL.len()],
     contacts: u32,
     previous: Option<(u64, f64)>,
+    turn: Option<(u64, f64, bool)>,
 }
 
 impl Footfalls {
     /// Keep attacks on the heel crossing. The interval between contacts
     /// changes the load, never the time of the sound or the world's RNG.
     pub(super) fn contact(&mut self, cue: &mut Cue, epoch: u64, now: f64) -> f32 {
-        let Cue::Step { second, .. } = cue else {
+        if let Cue::Scuff {
+            heel, alternate, ..
+        } = cue
+        {
+            // Swap performances on the first contact and keep the
+            // pair together. A stationary turn is never a stride.
+            if let Some((last, t, other)) = self.turn
+                && last == epoch
+                && now >= t
+            {
+                *alternate = if *heel { other } else { !other };
+            } else {
+                *alternate = false;
+            }
+            self.turn = Some((epoch, now, *alternate));
+            return 1.;
+        }
+        let Cue::Step { surface, take, .. } = cue else {
             return 1.;
         };
-        let dt = match self.previous.replace((epoch, now)) {
+        let previous = self.previous.replace((epoch, now));
+        let dt = match previous {
             Some((last, t)) if last == epoch && now > t && now - t < 0.9 => (now - t) as f32,
             _ => {
+                if previous.is_some_and(|(last, t)| last != epoch || now < t) {
+                    self.played.fill(0);
+                }
                 self.contacts = 0;
                 0.46
             }
         };
-        // Both shoes get a second take before the next pair of strides.
+        // Each surface has its own short sequence, retained over pauses.
+        // For a power-of-two bank an odd stride visits every clip. An even
+        // starting slot prevents a repeat across the end of a cycle.
+        let serial = &mut self.played[*surface as usize];
+        let n = u32::from(surface.takes());
+        let round = (*serial / n).wrapping_mul(0x9e37_79b9);
+        let stride = (round >> 24) | 1;
+        let first = (round >> 16) & !1;
+        *take = ((*serial % n * stride + first) % n) as u8;
+        *serial = serial.wrapping_add(1);
         let index = self.contacts;
         self.contacts = self.contacts.wrapping_add(1);
-        let reverse = (index >> 2).count_ones() & 1 != 0;
-        *second = (index & 2 != 0) ^ reverse;
         let weight = (0.42 / dt).sqrt().clamp(0.78, 1.09);
         let phase = (index.wrapping_mul(0x9e37_79b9) >> 16) as f32 / 65535.;
         weight * (0.86 + 0.15 * phase)
@@ -119,59 +185,120 @@ impl Footfalls {
 // length at compile time. A short bank cannot alias a neighbouring cue.
 const WAV: usize = 44;
 const STEP: usize = 7_680;
-const STEPS: &[u8; WAV + 2 * STEP * 4 * Surface::ALL.len()] =
+const STEPS: &[u8; WAV + 2 * STEP * Surface::offset(Surface::ALL.len())] =
     include_bytes!("../../../../assets/foley/steps.wav");
+const BRUSH: usize = 5760;
+const SCUFFS: &[u8; WAV + 2 * BRUSH * 4 * Surface::ALL.len()] =
+    include_bytes!("../../../../assets/foley/scuffs.wav");
 const DOOR: usize = 11_520;
 const DOORS: &[u8; WAV + 2 * DOOR * 2] = include_bytes!("../../../../assets/foley/doors.wav");
 
-fn take(wav: &[u8], frames: usize, slot: usize) -> Vec<i16> {
-    let begin = WAV + 2 * frames * slot;
-    let mono: Vec<_> = wav[begin..begin + 2 * frames]
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
-        .collect();
-    upsample_2x(&mono)
+/// Looking up a slice never decodes it. Dispatch and playback consult
+/// the same map so a cold recording cannot miss the synthesis budget.
+pub(super) struct Take(&'static [u8]);
+
+impl Take {
+    pub(super) fn pcm(self) -> Vec<i16> {
+        let mono: Vec<_> = self
+            .0
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]))
+            .collect();
+        upsample_2x(&mono)
+    }
 }
 
-pub(super) fn step(surface: Surface, right: bool, second: bool) -> Vec<i16> {
-    let slot = surface as usize * 4 + usize::from(second) * 2 + usize::from(right);
+fn take(wav: &'static [u8], frames: usize, slot: usize) -> Take {
+    let begin = WAV + 2 * frames * slot;
+    Take(&wav[begin..begin + 2 * frames])
+}
+
+fn step(surface: Surface, index: u8) -> Take {
+    let slot = Surface::offset(surface as usize) + usize::from(index % surface.takes());
     take(STEPS, STEP, slot)
 }
 
-pub(super) fn door(closed: bool) -> Vec<i16> {
-    take(DOORS, DOOR, usize::from(closed))
+const FRAMES: usize = 13_440;
+const WATER: &[u8; WAV + 2 * FRAMES * super::Wash::ALL.len()] =
+    include_bytes!("../../../../assets/foley/bathroom.wav");
+const KITCHEN: &[u8; WAV + 2 * FRAMES * super::Kitchen::ALL.len()] =
+    include_bytes!("../../../../assets/foley/kitchen.wav");
+const BED: &[u8; WAV + 2 * FRAMES * super::Bedding::ALL.len()] =
+    include_bytes!("../../../../assets/foley/bedding.wav");
+
+/// The same object brushes the fingers on the way up and lands on
+/// the deck on the way down. Its enclosing furniture can vary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ShelfObject {
+    Pencil,
+    Spool,
+    Book,
 }
 
-pub(super) fn wash(part: super::Wash) -> Vec<i16> {
-    const FRAMES: usize = 13_440;
-    const BANK: &[u8; WAV + 2 * FRAMES * super::Wash::ALL.len()] =
-        include_bytes!("../../../../assets/foley/bathroom.wav");
-    take(BANK, FRAMES, part as usize)
+impl ShelfObject {
+    // Order of lift and landing pairs after the generic hand sounds.
+    const ALL: [Self; 3] = [Self::Pencil, Self::Spool, Self::Book];
+
+    pub(crate) fn for_item(item: super::ItemKind) -> Option<Self> {
+        use super::ItemKind as I;
+        Some(match item {
+            I::Pencil => Self::Pencil,
+            I::Spool => Self::Spool,
+            I::Notebook
+            | I::PictureBook
+            | I::ReferenceBook
+            | I::PhotoBook
+            | I::Paperback
+            | I::ReadingGuide => Self::Book,
+            _ => return None,
+        })
+    }
 }
 
-pub(super) fn kitchen(part: super::Kitchen) -> Vec<i16> {
-    const FRAMES: usize = 13_440;
-    const BANK: &[u8; WAV + 2 * FRAMES * super::Kitchen::ALL.len()] =
-        include_bytes!("../../../../assets/foley/kitchen.wav");
-    take(BANK, FRAMES, part as usize)
+// Same order as handled_goods. The sixth adds a landing to the fifth lift.
+const TAKES: [Cue; 6] = [
+    Cue::BagRustle,
+    Cue::ClothRustle,
+    Cue::PageTurn,
+    Cue::PaperUnwrapCrunch,
+    Cue::ShelfHandling,
+    Cue::ShelfToBag,
+];
+pub(super) fn handling() -> impl Iterator<Item = Cue> {
+    TAKES
+        .into_iter()
+        .chain(ShelfObject::ALL.into_iter().flat_map(|object| {
+            [false, true].map(|setting_down| Cue::Handle {
+                object,
+                setting_down,
+            })
+        }))
 }
+const HANDS: &[u8; WAV + 2 * FRAMES * (TAKES.len() + 2 * ShelfObject::ALL.len())] =
+    include_bytes!("../../../../assets/foley/handling.wav");
 
-/// Same order as handled_goods in the offline edit. The first five
-/// sounds are independent. The sixth adds a landing to the same lift.
-pub(super) fn handling(cue: Cue) -> Option<Vec<i16>> {
-    const TAKES: [Cue; 6] = [
-        Cue::BagRustle,
-        Cue::ClothRustle,
-        Cue::PageTurn,
-        Cue::PaperUnwrapCrunch,
-        Cue::ShelfHandling,
-        Cue::ShelfToBag,
-    ];
-    const FRAMES: usize = 13_440;
-    const BANK: &[u8; WAV + 2 * FRAMES * TAKES.len()] =
-        include_bytes!("../../../../assets/foley/handling.wav");
-    let slot = TAKES.iter().position(|&take| take == cue)?;
-    Some(take(BANK, FRAMES, slot))
+pub(super) fn recording(cue: Cue) -> Option<Take> {
+    Some(match cue {
+        Cue::Step { surface, take, .. } => step(surface, take),
+        Cue::Scuff {
+            surface,
+            heel,
+            alternate,
+        } => take(
+            SCUFFS,
+            BRUSH,
+            4 * surface as usize + 2 * usize::from(alternate) + usize::from(heel),
+        ),
+        Cue::ClinicalStep(right) => step(Surface::Ceramic, u8::from(right)),
+        Cue::Ambience(kind, section) => kind.section(section),
+        Cue::Open | Cue::Close => take(DOORS, DOOR, usize::from(cue == Cue::Close)),
+        Cue::Wash(part) => take(WATER, FRAMES, part as usize),
+        Cue::Bedding(part) => take(BED, FRAMES, part as usize),
+        Cue::Kitchen(part) => take(KITCHEN, FRAMES, part as usize),
+        Cue::PanSizzle => take(KITCHEN, FRAMES, super::Kitchen::FryB as usize),
+        Cue::CutleryClink => take(KITCHEN, FRAMES, super::Kitchen::SpoonB as usize),
+        _ => take(HANDS, FRAMES, handling().position(|take| take == cue)?),
+    })
 }
 
 /// Equal-power handles on the 560 ms pan and water takes overlap for 160 ms.
@@ -228,7 +355,7 @@ impl Ambience {
             .flat_map(|kind| (0..Self::COUNT).map(move |i| Cue::Ambience(kind, i)))
     }
 
-    pub(super) fn pcm(self, section: u8) -> Vec<i16> {
+    fn section(self, section: u8) -> Take {
         const FRAMES: usize = 48_000;
         const BANK: &[u8; WAV + 2 * FRAMES * Ambience::ALL.len() * Ambience::COUNT as usize] =
             include_bytes!("../../../../assets/foley/atmosphere.wav");
@@ -277,6 +404,21 @@ impl AirClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_cover_is_audible_only_on_the_exposed_ground() {
+        for (terrain, outside) in [
+            (Terrain::Forest, Surface::Forest),
+            (Terrain::Field, Surface::Grass),
+            (Terrain::Grass, Surface::Grass),
+        ] {
+            assert_eq!(Surface::at(terrain, 0, None), outside);
+            assert_eq!(Surface::at(terrain, 0, Some("Gravel")), Surface::Gravel);
+            for storey in [-1, 1] {
+                assert_eq!(Surface::at(terrain, storey, None), Surface::Wood);
+            }
+        }
+    }
 
     #[test]
     fn weather_crosses_the_threshold_and_uses_real_seconds_at_any_tick_rate() {
@@ -334,11 +476,57 @@ mod tests {
     }
 
     #[test]
+    fn stationary_turns_pair_the_recordings_without_advancing_the_stride() {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut sequence = Footfalls::default();
+        let mut control = Footfalls::default();
+        for surface in Surface::ALL {
+            for (epoch, alternate) in [(1, false), (1, true), (2, false)] {
+                for heel in [false, true] {
+                    let mut cue = Cue::Scuff {
+                        surface,
+                        heel,
+                        alternate: !alternate,
+                    };
+                    let now = if alternate { 2. } else { 1. } + if heel { 0.2 } else { 0. };
+                    sequence.contact(&mut cue, epoch, now);
+                    assert_eq!(
+                        cue,
+                        Cue::Scuff {
+                            surface,
+                            heel,
+                            alternate
+                        }
+                    );
+                    let pcm = cue.samples();
+                    if epoch == 1 {
+                        assert!(seen.insert(pcm), "{cue:?}");
+                    }
+                    assert!(pcm[..1920].iter().any(|s| s.unsigned_abs() > 120));
+                    assert!(pcm[0] == 0 && pcm[pcm.len() - 1].unsigned_abs() < 4);
+                    assert!(pcm.iter().all(|s| s.unsigned_abs() < 2600));
+                }
+            }
+            for t in [0.8, 1.25] {
+                let mut a = surface.step(true);
+                let mut b = a;
+                assert_eq!(
+                    sequence.contact(&mut a, 2, t),
+                    control.contact(&mut b, 2, t)
+                );
+                assert_eq!(a, b);
+            }
+        }
+    }
+
+    #[test]
     fn both_feet_vary_on_every_floor_without_a_click_or_a_late_contact() {
         let mut seen = std::collections::BTreeSet::new();
         for surface in Surface::ALL {
             let mut sequence = Footfalls::default();
-            for (i, right) in [false, true, false, true].into_iter().enumerate() {
+            assert!(surface.takes().is_power_of_two());
+            for i in 0..surface.takes() {
+                let right = i % 2 != 0;
                 let mut cue = surface.step(right);
                 sequence.contact(&mut cue, 0, i as f64 * 0.45);
                 assert!(matches!(cue, Cue::Step { right: side, .. } if side == right));
@@ -354,6 +542,33 @@ mod tests {
                 assert_eq!(sequence.contact(&mut neutral, 0, 0.), 1.);
                 assert_eq!(neutral, Cue::Open);
             }
+            // Several trips across a threshold, including short walks
+            // separated by long stops. No other surface consumes this bank.
+            let mut last = None;
+            let mut sets = std::collections::BTreeSet::new();
+            for trip in 1..=8 {
+                let mut takes = Vec::new();
+                for i in 0..surface.takes() {
+                    let mut cue = surface.step(i % 2 != 0);
+                    let now = f64::from(20 * trip) + f64::from(i) * 1.2;
+                    sequence.contact(&mut cue, 0, now);
+                    let Cue::Step { take, .. } = cue else {
+                        unreachable!()
+                    };
+                    assert_ne!(last, Some(take));
+                    last = Some(take);
+                    assert!(!takes.contains(&take));
+                    takes.push(take);
+                    let other = if surface == Surface::Wood {
+                        Surface::TimberStair
+                    } else {
+                        Surface::Wood
+                    };
+                    sequence.contact(&mut other.step(false), 0, now + 0.2);
+                }
+                sets.insert(takes);
+            }
+            assert!(sets.len() > 1);
         }
     }
 }

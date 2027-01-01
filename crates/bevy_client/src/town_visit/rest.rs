@@ -2,8 +2,11 @@
 //! as a resident. The visit issues movement and ordinary fixture controls.
 use super::choose_control;
 use sandbox_world::{
-    Sandbox, agents::AgentId, ai::affordances::AffordanceKind,
+    Sandbox,
+    agents::AgentId,
+    ai::affordances::AffordanceKind,
     routines::PlayerFixtureActionKind as Control,
+    stock::{ItemKind, StockContainer},
 };
 use worldgen::storeys::StoreyPosition;
 
@@ -46,6 +49,14 @@ impl RestStop {
                     .bed_at(self.at.point)
                     .is_some_and(|bed| bed.side.standing() == self.standing)
             })
+    }
+
+    /// Sample an occupied row with the ordinary bag controls. Different
+    /// seeds should also exercise the far end of the shelf. Selection
+    /// neither advances the simulation RNG nor depends on the camera.
+    pub(crate) fn wardrobe_item(world: &Sandbox, bin: &StockContainer) -> Option<ItemKind> {
+        let row = world.seed().checked_rem(bin.stacks.len() as u64)? as usize;
+        Some(bin.stacks[row].item)
     }
 
     pub(crate) fn wardrobe(self, world: &Sandbox, actor: AgentId) -> Option<StoreyPosition> {
@@ -183,7 +194,7 @@ mod tests {
             let reload = w.restore_matching_binary(&saved).expect("reload shelf");
             assert_eq!(bin(&reload).as_ref(), Some(&before));
             assert_eq!(stop.wardrobe(&reload, id), Some(side));
-            let item = before.stacks.first().expect("furnished storage").item;
+            let item = RestStop::wardrobe_item(w, &before).expect("furnished storage");
             if side != stop.standing {
                 assert!(!stop.select(w));
             }
@@ -196,10 +207,17 @@ mod tests {
                 std::time::Duration::from_secs_f32(crate::explorer_figure::ShelfReach::DURATION);
             exp.world.advance_time(cycle.mul_f32(0.41));
             assert_eq!(held.take_touch(&exp.world), None);
+            assert!(held.carried(&exp.world).is_none());
             exp.world.advance_time(cycle.mul_f32(0.07));
             let hand = held.contact(&exp.world).expect("on the shelf");
             assert!(hand.pressing());
             assert!(held.before_contact(&exp.world).is_none());
+            let (unit, hand_index, grip) = held
+                .carried(&exp.world)
+                .expect("the shelf released one article");
+            assert!(unit.taking && unit.kind == item);
+            assert_eq!(hand_index, hand.arm);
+            assert_eq!(grip, 1.);
             let (lift, source) = held.take_touch(&exp.world).expect("one lift");
             assert_eq!(source, hand.grip);
             assert_ne!(lift, crate::footfall_audio::Cue::ShelfToBag);
@@ -223,6 +241,13 @@ mod tests {
                 "cabinet end or shoulder in front of grip: {seed} {front} {clear} {high}"
             );
             exp.world.advance_time(cycle.mul_f32(0.60));
+            assert!(
+                exp.shelf_reach
+                    .as_ref()
+                    .unwrap()
+                    .carried(&exp.world)
+                    .is_none()
+            );
             let linger =
                 crate::room_camera::occupied(&exp, origin, Some((view.translation, 0.14)), None)
                     .expect("between items");
@@ -239,6 +264,9 @@ mod tests {
             let returning = exp.shelf_reach.as_mut().expect("reach to put back");
             let w = &mut exp.world;
             assert_eq!(returning.before_contact(w), Some(&after));
+            let (unit, arm, _) = returning.carried(w).expect("still held on approach");
+            assert!(!unit.taking && unit.kind == item);
+            assert_eq!(arm, hand.arm);
             assert_eq!(
                 returning
                     .contact(w)
@@ -247,9 +275,31 @@ mod tests {
                 source
             );
             w.advance_time(cycle + WORLD_TICK);
+            assert!(returning.carried(w).is_none());
+            assert!(stale.released(w));
             assert_eq!(stale.take_touch(w), None);
             // Fast-forward over the hold without missing the return.
-            assert_eq!(returning.take_touch(w).map(|(cue, _)| cue), Some(lift));
+            let (land, on_shelf) = returning.take_touch(w).expect("one landing");
+            assert_eq!(on_shelf, source);
+            use crate::footfall_audio::{Cue, ShelfObject};
+            if let Some(object) = ShelfObject::for_item(item) {
+                assert_eq!(
+                    lift,
+                    Cue::Handle {
+                        object,
+                        setting_down: false
+                    }
+                );
+                assert_eq!(
+                    land,
+                    Cue::Handle {
+                        object,
+                        setting_down: true
+                    }
+                );
+            } else {
+                assert_eq!(land, lift);
+            }
             assert_eq!(returning.take_touch(w), None);
             assert_eq!(bin(w).as_ref(), Some(&before));
             follow_to(w, stop.standing);
@@ -267,7 +317,9 @@ mod tests {
             follow_to(w, side);
             assert_eq!(bin(w).as_ref(), Some(&before));
             follow_to(w, start);
-            eprintln!("{seed} bed {stop:?}, shelf {side:?}, returned {item:?}");
+            eprintln!(
+                "{seed} bed {stop:?}, shelf {side:?}, returned {item:?} with hand {hand_index}"
+            );
             shared |= side == stop.standing;
             separate |= side != stop.standing;
             levels.insert(side.level);
@@ -453,6 +505,10 @@ mod tests {
         assert!(!exp.world.bed_occupied(stop.at));
         assert!(exp.world.agent_fixture_use(id).is_none());
         let exit = GettingUp::current(exp).expect("complete the return");
+        assert_eq!(
+            exit.planted, here,
+            "the physical rise stays at the former cell"
+        );
         assert_eq!(exit.motion.phase, pose.phase);
         assert_eq!(exit.motion.contact.offset, pose.contact.offset);
         let next =

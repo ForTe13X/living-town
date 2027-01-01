@@ -155,6 +155,7 @@ impl HomeLease {
                     storeys,
                     floor,
                     &access.bed_places(world.seed(), world.generation_version()),
+                    world.floor_pots(b, floor),
                     points,
                 ));
             }
@@ -183,10 +184,13 @@ impl HomeFloor {
         storeys: &BuildingStoreys,
         floor: &FloorPlan,
         beds: &[WorkingSide],
+        floor_pots: Arc<[Point]>,
         points: Vec<Point>,
     ) -> Self {
         let level = floor.level;
-        HomeFloor::from_points(level, points).with_rest(
+        let mut home = HomeFloor::from_points(level, points);
+        home.floor_pots = floor_pots;
+        home.with_rest(
             |p| {
                 if level == 0 && crate::cardinal_neighbors(b.door, p)
                     || storeys.stairs.iter().any(|s| {

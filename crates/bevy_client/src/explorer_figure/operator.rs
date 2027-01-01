@@ -1,6 +1,8 @@
 //! Solve fitted actions in the same skeleton used for ordinary walking.
 //! A station provides a path from the current cell, a stance and both
 //! hand targets. These remain local across changes of render origin.
+mod chair;
+pub(super) use chair::Seating;
 mod dining;
 mod entry;
 mod rail;
@@ -102,8 +104,13 @@ fn raised_shoulder(sign: f32, lift: f32) -> Vec3 {
 /// Put the contact on the finger pad. A bent wrist and curled fingers
 /// put it several centimetres off the forearm's axis.
 fn elbow_to_pad(pose: &PlayerCc0Pose, right: bool) -> Vec3 {
-    let sign = if right { -1. } else { 1. };
     let hand = if right { Bone::RHand } else { Bone::LHand };
+    let wrist = hand_bind(right) * delta(hand, pose);
+    FORE * Vec3::Y + wrist * index_pad(pose, right)
+}
+
+fn index_pad(pose: &PlayerCc0Pose, right: bool) -> Vec3 {
+    let sign = if right { -1. } else { 1. };
     let finger = |phalanx| {
         if right {
             Bone::RFinger { digit: 1, phalanx }
@@ -112,12 +119,11 @@ fn elbow_to_pad(pose: &PlayerCc0Pose, right: bool) -> Vec3 {
         }
     };
     let bind = |x, y: f32, z: f32, w| Quat::from_xyzw(x, y * sign, z * sign, w).normalize();
-    let wrist = hand_bind(right) * delta(hand, pose);
     let a = bind(0.069581, -0.036652, -0.147569, 0.985920) * delta(finger(1), pose);
     let b = bind(-0.029174, -0.029795, -0.101866, 0.993924) * delta(finger(2), pose);
     let c = bind(-0.006596, -0.016720, -0.065864, 0.997667) * delta(finger(3), pose);
     let tip = a * (Vec3::Y * 0.0267 + b * (Vec3::Y * 0.023961 + c * Vec3::Y * 0.018));
-    FORE * Vec3::Y + wrist * (Vec3::new(sign * 0.004141, 0.106292, 0.027002) + tip)
+    Vec3::new(sign * 0.004141, 0.106292, 0.027002) + tip
 }
 
 fn solve(span: Vec3, lower: Vec3, right: bool) -> (Vec3, Vec3) {
@@ -457,22 +463,31 @@ mod tests {
                         assert!(pose.root_offset.length() <= 0.281);
                         let actual = pad(&pose, hand.arm == 1);
                         let facing = Quat::from_rotation_y(pose.root_yaw);
-                        let ankles = [false, true].map(|right| {
-                            let ([_, _, ankle], _) = leg_chain(&pose, right);
-                            pose.root_offset + facing * ankle
+                        // A planted heel can carry a turning ankle. Compare
+                        // the same floor contact before and after each step.
+                        let heel = super::super::footing::Rocker::contact_marks()[0];
+                        let heels = [false, true].map(|right| {
+                            let ([_, _, ankle], shoe) = leg_chain(&pose, right);
+                            pose.root_offset + facing * (ankle + shoe * heel)
                         });
                         if frame == 0 || frame == SAMPLES {
                             let stance = 2. * super::super::footing::half_width(0., 0.);
-                            assert!((ankles[0].distance(ankles[1]) - stance).abs() < 0.001);
+                            assert!((heels[0].distance(heels[1]) - stance).abs() < 0.001);
                         }
                         if let Some((point, feet)) = previous {
                             let rate =
                                 SAMPLES as f32 / crate::explorer_figure::ShelfReach::DURATION;
                             speed = speed.max(point.distance(actual) * rate);
-                            slip = slip
-                                .max(feet[0].distance(ankles[0]).min(feet[1].distance(ankles[1])));
+                            let drift = [0, 1].map(|i| {
+                                if feet[i].y.abs().max(heels[i].y.abs()) < 0.001 {
+                                    feet[i].distance(heels[i])
+                                } else {
+                                    f32::INFINITY
+                                }
+                            });
+                            slip = slip.max(drift[0].min(drift[1]));
                         }
-                        previous = Some((actual, ankles));
+                        previous = Some((actual, heels));
                         if !hand.pressing() {
                             continue;
                         }
@@ -499,7 +514,7 @@ mod tests {
             }
         }
         eprintln!(
-            "shelf peak {:.3} mm {worst:?}, hand {speed:.2} m/s, slower ankle {:.3} mm",
+            "shelf peak {:.3} mm {worst:?}, hand {speed:.2} m/s, support heel {:.3} mm",
             peak * 1000.,
             slip * 1000.
         );
@@ -549,6 +564,7 @@ mod tests {
         assert!(peak < 0.005);
     }
     mod rest;
+    mod seating;
 
     fn crown(pose: &PlayerCc0Pose) -> Vec3 {
         head_point(pose, Vec3::Y * 0.101)

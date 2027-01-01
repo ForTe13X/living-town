@@ -1,7 +1,7 @@
 //! Fit a separate rail terminal on the same retained street reserve.
 use super::{
-    HALF_PLATFORM, Orientation, SubwayAtlas, SubwayStation, SubwaySurface, below_clear, build_span,
-    grade, plan_roles_span, street_section_span, surface_clear,
+    HALF_PLATFORM, Orientation, PlatformSurvey, SubwayAtlas, SubwayStation, SubwaySurface,
+    below_clear, build_span, grade, plan_roles_span, surface_clear,
 };
 use crate::regional::{RegionalWorld, TractTile, UrbanDistrict};
 use crate::{Point, Terrain, storeys::StoreyPosition};
@@ -142,6 +142,7 @@ fn fit(
     } else {
         MAX_SPACING
     };
+    let mut survey = PlatformSurvey::new(world, district);
     for &half in halves {
         for metres in start_half + half + BETWEEN_PLATFORMS..=max_spacing {
             for sense in [1, -1] {
@@ -172,9 +173,7 @@ fn fit(
                             inward,
                             mirror,
                         };
-                        if !street_section_span(world, district, o, half)
-                            || !surface_clear(world, district, o, None)
-                        {
+                        if !survey.permits(o, half) || !surface_clear(world, district, o, None) {
                             continue;
                         }
                         let roles = plan_roles_span(o, None, half);

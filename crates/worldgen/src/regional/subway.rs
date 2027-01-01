@@ -274,6 +274,7 @@ fn fit_station(
     district: &UrbanDistrict,
     line: &BusLoop,
 ) -> Option<SubwayStation> {
+    let mut survey = PlatformSurvey::new(world, district);
     for stop in [1, 0] {
         let boarding = line.stops[stop].boarding;
         let routes = super::bus::walk_graph(world, district, boarding, TRANSFER_LIMIT);
@@ -298,7 +299,7 @@ fn fit_station(
                         inward: [dx, dz],
                         mirror: 1,
                     };
-                    if !street_section_span(world, district, orientation, half_platform) {
+                    if !survey.permits(orientation, half_platform) {
                         continue;
                     }
                     for mirror in [1, -1] {
@@ -363,40 +364,64 @@ fn fit_station(
 }
 
 fn grade(world: &RegionalWorld, point: Point) -> Option<u16> {
-    world.atlas().sample(point).map(|sample| sample.elevation_m)
+    world.atlas().elevation_at(point)
 }
 
-fn street_section_span(
-    world: &RegionalWorld,
-    district: &UrbanDistrict,
-    o: Orientation,
-    half_platform: i32,
-) -> bool {
-    if ![-1, -2]
-        .into_iter()
-        .all(|z| district.tile(o.point(0, z)) == Some(TractTile::Sidewalk))
-    {
-        return false;
+/// Many entrances, both orientations and several platform lengths share
+/// the same street. Retain only absolute grade and eligibility for this
+/// immutable district search. Each entrance supplies its own grade limit.
+struct PlatformSurvey<'a> {
+    world: &'a RegionalWorld,
+    district: &'a UrbanDistrict,
+    grades: rustc_hash::FxHashMap<(Point, bool), Option<u16>>,
+}
+
+impl<'a> PlatformSurvey<'a> {
+    fn new(world: &'a RegionalWorld, district: &'a UrbanDistrict) -> Self {
+        Self {
+            world,
+            district,
+            grades: Default::default(),
+        }
     }
-    let Some(datum) = grade(world, o.origin) else {
-        return false;
-    };
-    let allow_buried_tails = world.features.real_scale_buildings;
-    (-half_platform..=half_platform).all(|x| {
-        (-9..=-3).all(|z| {
-            let point = o.point(x, z);
-            let terrain = world.tile(point).terrain;
-            let surface_ok = if allow_buried_tails && x.abs() > 8 {
+
+    fn height(&mut self, point: Point, buried: bool) -> Option<u16> {
+        *self.grades.entry((point, buried)).or_insert_with(|| {
+            let world = self.world;
+            let clear = if buried {
                 world.atlas().is_dry_ground(point)
                     && world.building_id_at(point).is_none()
-                    && !matches!(terrain, Terrain::Water | Terrain::Bridge)
+                    && !matches!(world.tile(point).terrain, Terrain::Water | Terrain::Bridge)
             } else {
-                district.tile(point) == Some(TractTile::Street) && terrain == Terrain::Road
+                self.district.tile(point) == Some(TractTile::Street)
+                    && world.tile(point).terrain == Terrain::Road
             };
-            surface_ok
-                && grade(world, point).is_some_and(|elevation| elevation.abs_diff(datum) <= 2)
+            if clear { grade(world, point) } else { None }
         })
-    })
+    }
+
+    fn permits(&mut self, o: Orientation, half_platform: i32) -> bool {
+        if ![-1, -2]
+            .into_iter()
+            .all(|z| self.district.tile(o.point(0, z)) == Some(TractTile::Sidewalk))
+        {
+            return false;
+        }
+        let Some(datum) = grade(self.world, o.origin) else {
+            return false;
+        };
+        // Test the street under the entrance before the buried tails.
+        let allow_tails = self.world.features.real_scale_buildings;
+        std::iter::once(0)
+            .chain((1..=half_platform).flat_map(|i| [-i, i]))
+            .all(|x| {
+                let buried = allow_tails && x.abs() > 8;
+                (-9..=-3).all(|z| {
+                    self.height(o.point(x, z), buried)
+                        .is_some_and(|h| h.abs_diff(datum) <= 2)
+                })
+            })
+    }
 }
 
 fn surface_clear(

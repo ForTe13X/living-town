@@ -193,7 +193,7 @@ impl TransferAtlas {
     }
     fn ward_at<'a>(&'a self, w: &RegionalWorld, p: Point) -> Option<&'a Ward> {
         let ids = self.bins.get(&grid(p, BIN))?;
-        let owner = w.atlas.sample(p)?.settlement?.id;
+        let owner = w.atlas.catchment_at(p)?.id;
         ids.iter()
             .map(|&i| &self.wards[i])
             .find(|ward| ward.anchor.id == owner && ward.rect.contains(p))
@@ -345,8 +345,9 @@ impl Ward {
                 for i in 0..4 {
                     let p = plus(rect.min, (2 * i + 1) * width / 8, (2 * j + 1) * height / 8);
                     if w.atlas
-                        .sample(p)
-                        .is_some_and(|z| !z.water && z.settlement.is_some_and(|a| a.id == s.id))
+                        .land_at(p)
+                        .and_then(|ground| ground.settlement())
+                        .is_some_and(|a| a.id == s.id)
                     {
                         land += 1;
                     }
@@ -451,8 +452,8 @@ impl Ward {
                 if !*checked_donors.entry(d.lot.door).or_insert_with(|| {
                     d.lot.footprint_tiles().all(|p| {
                         w.atlas
-                            .sample(p)
-                            .is_some_and(|sample| w.site_tile(p, sample.elevation_m).is_none())
+                            .elevation_at(p)
+                            .is_some_and(|height| w.site_tile(p, height).is_none())
                             && w.farmsteads.as_ref().is_none_or(|a| a.tile(p).is_none())
                     })
                 }) {

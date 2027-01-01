@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 
-use super::super::{BusLoop, RegionalWorld, TractTile, UrbanDistrict, bus::walk_graph};
+use super::super::{BusLoop, RegionalWorld, TractTile, UrbanDistrict, bus::WalkSurvey};
 use super::road::{self, RoadFit};
 use crate::{ChunkCoord, Point, Terrain};
 
@@ -333,9 +333,10 @@ pub(super) fn fit(world: &RegionalWorld, bus: &BusLoop) -> Option<CoachBay> {
         .collect();
     let mut stops = [0, 1];
     stops.sort_by_key(|s| !rail_stops.contains(s));
+    let mut survey = WalkSurvey::new(world, district);
     stops.into_iter().find_map(|stop| {
         let target = bus.stops[stop].boarding;
-        let routes = walk_graph(world, district, target, WALK_LIMIT);
+        let routes = survey.routes(target, WALK_LIMIT);
         let mut frames = perimeter
             .iter()
             .copied()

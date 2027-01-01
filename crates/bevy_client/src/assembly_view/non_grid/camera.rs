@@ -360,7 +360,7 @@ impl<'a> Sight<'a> {
             |p| self.pull_in(p, h),
             |eye, target, ignore| self.sightline(eye, target, h, ignore),
             |eye| self.floor.room_at(eye) == room,
-            |_| false,
+            |_| crate::room_camera::ContactView::Hidden,
         )
     }
 }

@@ -962,7 +962,7 @@ pub(super) fn active_routine_props_with_variant(
     props_for_pose(
         world,
         last_breakfast,
-        fittings::Interaction::routine(world).is_some(),
+        fittings::Interaction::routine(world).is_some_and(fittings::Interaction::controls_hands),
     )
 }
 
@@ -2735,6 +2735,37 @@ impl Gait {
         Some(*self.entry_heading.get_or_insert(initial))
     }
 
+    // A fitted rest already moves through sitting, reclining and rising.
+    // The same lease can also report a generic seat (including a zero
+    // approach vector in a rotated room). Never leave that blend running
+    // under the transfer, ready to surface on the first frame back on foot.
+    fn settle_seat(
+        &mut self,
+        bed: Option<crate::assembly_view::BedMotion>,
+        seat: Option<f32>,
+        first: bool,
+        dt: f32,
+    ) -> Option<f32> {
+        if bed.is_some() {
+            self.strength = 0.;
+            self.seated = 0.;
+            self.sleep_blend = 0.;
+            return None;
+        }
+        if let Some(heading) = seat {
+            self.seat_heading = heading;
+            self.strength = 0.;
+            self.seated = if first {
+                1.
+            } else {
+                (self.seated + dt / 0.38).min(1.)
+            };
+        } else {
+            self.seated = (self.seated - dt / 0.34).max(0.);
+        }
+        seat
+    }
+
     fn face_action(
         &mut self,
         station: Option<f32>,
@@ -2901,7 +2932,6 @@ pub(super) fn animate(
         gait.prev_vehicle_heading = None;
         gait.driver_steer_rad *= (-elapsed * 10.0).exp();
     }
-    let active_contact = crate::assembly_view::body_contact(&expedition.world);
     let interaction = fittings::Interaction::player(&expedition);
     let station = interaction.and_then(fittings::Interaction::station);
     let display = matches!(interaction, Some(fittings::Interaction::Stock(_)))
@@ -2911,25 +2941,28 @@ pub(super) fn animate(
     } else {
         None
     };
-    let turning = display || bedding.is_some();
+    let seating = match interaction {
+        Some(fittings::Interaction::Seat(seat)) => Some(seat),
+        _ => None,
+    };
+    let active_contact = bedding
+        .map(|b| b.contact)
+        .or_else(|| seating.map(|s| s.contact))
+        .or_else(|| crate::assembly_view::body_contact(&expedition.world));
+    let turning = display || bedding.is_some() || seating.is_some();
     let entry_heading = gait.approach_from(station, turning);
-    // Keep the old support only during stand-up, never across a floor change.
+    // Installed seating returns to the aisle within its own lease.
+    // Don't play a second rise over the first walking frame.
+    if gait.body_contact.is_some_and(|p| !p.sleep) && seating.is_none() {
+        gait.seated = 0.;
+    }
     gait.body_contact = active_contact.or_else(|| {
-        gait.body_contact.filter(|p| {
-            p.current_floor(&expedition.world)
-                && if p.sleep {
-                    gait.sleep_blend > 0.
-                } else {
-                    gait.seated > 0.
-                }
-        })
+        gait.body_contact
+            .filter(|p| p.sleep && gait.sleep_blend > 0. && p.current_floor(&expedition.world))
     });
     let fitted_bed = gait.body_contact.filter(|p| p.sleep);
     let fitted_seat = gait.body_contact.filter(|p| !p.sleep);
     let seat_heading = active_contact
-        // A fitted rest owns the sit, pivot and rise. A second,
-        // generic seat blend would still be active after standing up.
-        .filter(|_| bedding.is_none())
         .map(|p| p.yaw)
         .or_else(|| {
             expedition.world.player_bed_rest().map(|rest| {
@@ -2948,17 +2981,15 @@ pub(super) fn animate(
                 .and_then(|m| m.seated_pose.map(|(yaw, _)| yaw))
         })
         .or(veh_heading);
-    if let Some(heading) = seat_heading {
-        gait.seat_heading = heading;
+    let seat_heading = if let Some(seat) = seating {
         gait.strength = 0.;
-        gait.seated = if first_frame {
-            1.
-        } else {
-            (gait.seated + elapsed / 0.38).min(1.)
-        };
+        gait.toilet_blend = 0.;
+        gait.seated = seat.phase;
+        gait.seat_heading = seat.contact.yaw;
+        seat_heading
     } else {
-        gait.seated = (gait.seated - elapsed / 0.34).max(0.);
-    }
+        gait.settle_seat(bedding, seat_heading, first_frame, elapsed)
+    };
     let throwing = super::pottery::throwing_pose(&expedition.world);
     let reach = expedition
         .shelf_reach
@@ -2981,7 +3012,9 @@ pub(super) fn animate(
         expedition.world.generation_version() >= GROUNDED_NATURE_REGION_GENERATOR_VERSION
     });
     let walking = grounded.is_some_and(|(root_tf, _)| {
-        plant.is_none()
+        bedding.is_none()
+            && seating.is_none()
+            && plant.is_none()
             && pushing.is_none()
             && reach.is_none()
             && throwing.is_none()
@@ -2997,13 +3030,32 @@ pub(super) fn animate(
     }
     // Cast along the very same smoothed heading that will rotate the
     // skeleton this frame. Sampling before this turn lagged the boots.
-    gait.face_action(
-        station.map(|s| s.approach_yaw()),
-        seat_heading,
-        motion_override.as_deref().and_then(|m| m.standing_facing),
-        walking,
-        elapsed,
-    );
+    let pivot = loco_res
+        .as_deref()
+        .and_then(|l| l.passage)
+        .filter(|_| walking && station.is_none() && traversal.is_none())
+        .and_then(|step| step.pivot(expedition.world.player(), time.elapsed_secs_f64()));
+    let mut scuff = None;
+    let lead = if let Some(turn) = pivot {
+        gait.heading = turn.yaw;
+        gait.visual_heading = turn.yaw;
+        gait.visual_heading_init = true;
+        scuff = gait
+            .walk
+            .pivot(turn.yaw, turn.arc, turn.progress, elapsed)
+            .map(|(right, heel)| (right, heel, turn.floor));
+        gait.strength = 0.;
+        turn.arc.signum() * (std::f32::consts::PI * turn.progress).sin()
+    } else {
+        gait.face_action(
+            station.map(|s| s.approach_yaw()),
+            seat_heading,
+            motion_override.as_deref().and_then(|m| m.standing_facing),
+            walking,
+            elapsed,
+        );
+        0.
+    };
     let (locomotion, cc0_locomotion) = if walking {
         let mut sole_pitch = [0.; 2];
         let installed =
@@ -3047,21 +3099,38 @@ pub(super) fn animate(
             gait.strength = gait.walk.blend();
         }
         if station.is_none()
-            && let Some(right) = gait.walk.landing
             && let Some(mut cues) = footsteps
         {
-            // The ear and emitters measure height from this storey.
-            // Keep the smooth render position between grid crossings.
-            let sole = gait.walk.heel_strike(right);
-            cues.write(crate::SpatialInteractionCue {
-                cue: installed.map_or_else(
+            // Measure from this storey and from the same planted point
+            // as the rig. Both shoes stay in the departure tile on a turn.
+            let mut play = |cue, right, heel| {
+                let sole = gait.walk.contact(right, heel);
+                cues.write(crate::SpatialInteractionCue {
+                    cue,
+                    world_pos: local.with_y(0.) + Quat::from_rotation_y(gait.visual_heading) * sole,
+                    enclosure: crate::sound_enclosure(&expedition),
+                    transmission: 1.,
+                });
+            };
+            if let Some((right, heel, floor)) = scuff {
+                let surface = floor
+                    .unwrap_or_else(|| crate::footfall_audio::Surface::under(&expedition.world));
+                play(
+                    crate::footfall_audio::Cue::Scuff {
+                        surface,
+                        heel,
+                        alternate: false,
+                    },
+                    right,
+                    heel,
+                );
+            } else if let Some(right) = gait.walk.landing.filter(|_| pivot.is_none()) {
+                let cue = installed.map_or_else(
                     || crate::footfall_audio::Cue::explorer_step(&expedition.world, right),
                     |(_, flight)| flight.surface().step(right),
-                ),
-                world_pos: local.with_y(0.) + Quat::from_rotation_y(gait.visual_heading) * sole,
-                enclosure: crate::sound_enclosure(&expedition),
-                transmission: 1.,
-            });
+                );
+                play(cue, right, true);
+            }
         }
         (
             Some(gait.walk.pose()),
@@ -3071,7 +3140,8 @@ pub(super) fn animate(
         (None, None)
     };
     let phase = gait.walk.phase() * std::f32::consts::TAU;
-    let shoulders = gait.walk.shoulders(gait.speed_mps);
+    let mut shoulders = gait.walk.shoulders(gait.speed_mps);
+    shoulders.yaw += 0.14 * lead;
     let swing = phase.sin() * gait.strength;
     let beat = time.elapsed_secs();
 
@@ -3084,7 +3154,7 @@ pub(super) fn animate(
     }
     let (active_atomic_kind, is_wash_hands, live_wave6_pose) =
         gait.gesture(&expedition.world, interaction.is_some(), elapsed);
-    let is_sleeping = !matches!(interaction, Some(fittings::Interaction::Bed(_)))
+    let is_sleeping = bedding.is_none()
         && gait.strength < 0.08
         && working.is_none()
         && (expedition.world.player_bed_rest().is_some()
@@ -3154,7 +3224,11 @@ pub(super) fn animate(
                     | sandbox_world::routines::atomic::AtomicKind::SitQuietly
             )
         );
-    let live_props = props_for_pose(&expedition.world, None, interaction.is_some());
+    let live_props = props_for_pose(
+        &expedition.world,
+        None,
+        interaction.is_some_and(fittings::Interaction::controls_hands),
+    );
     // M6/M10 fix: only brace left arm when a visible bag/tote prop is actually held in hand
     // (never freezing left arm whenever pockets hold coins/tickets!).
     let carries_bag = live_props[0] == Some(RoutinePropKind::GroceryBag);
@@ -3245,7 +3319,9 @@ pub(super) fn animate(
     }
 
     // Subtle social gaze toward nearest same-floor resident within 4.5 m while standing/conversing.
-    let near_npc_yaw = if gait.strength < 0.12 && !is_sleeping {
+    let near_npc_yaw = if pivot.is_some() {
+        Some(0.44 * lead)
+    } else if gait.strength < 0.12 && !is_sleeping {
         let p = expedition.world.player();
         let lvl = expedition.world.player_level();
         expedition
@@ -4837,6 +4913,7 @@ pub(super) fn animate(
             finger_curl: [curl_l, curl_r],
             finger_splay: relaxed.map(|a| a.map_or(1., |s| s.gather)),
             thumb_grip: [thumb_l, thumb_r],
+            pinch: None,
             move_speed_mps: gait.speed_mps,
             yaw_vel_rad_s: gait.turn_rate_rad_s,
             moka_pour_01,
@@ -4853,13 +4930,8 @@ pub(super) fn animate(
             action.apply(&mut cc0_pose);
             if entry_heading.is_some() {
                 gait.visual_heading = cc0_pose.root_yaw;
-                if let Some(bed) = bedding
-                    && bed.phase >= 0.18
-                {
-                    // When we next stand, face the clear side already
-                    // reached on entry rather than undoing the turn.
-                    gait.entry_heading =
-                        Some(bed.contact.yaw + bed.entry().map_or(0., |(_, turn, _)| turn));
+                if let Some(yaw) = bedding.and_then(|bed| bed.seated_heading()) {
+                    gait.entry_heading = Some(yaw);
                 }
                 if turning {
                     gait.heading = cc0_pose.root_yaw;
@@ -5157,6 +5229,37 @@ mod tests {
         assert_eq!((g.walk.phase(), g.strength), (moving, 0.));
         g.follow(origin, Vec3::splat(128.), 0.1, None);
         assert_eq!((g.walk.phase(), g.strength, g.speed_mps), (0., 0., 0.));
+    }
+
+    #[test]
+    fn gait_stands_once_even_if_the_same_rest_also_reports_a_seat() {
+        use crate::assembly_view::BedMotion;
+        for hz in [15, 60, 144] {
+            let dt = 1. / hz as f32;
+            for bed in BedMotion::installed_samples().chain([
+                BedMotion::sample(worldgen::Point::new(1, 0), 0., false),
+                BedMotion::sample(worldgen::Point::new(0, -1), 0., true),
+            ]) {
+                let mut gait = Gait::default();
+                // Load midway through a transfer, with a previous seat in view.
+                assert_eq!(gait.settle_seat(None, Some(0.41), true, dt), Some(0.41));
+                gait.sleep_blend = 0.45;
+                let yaw = -2.54;
+                gait.heading = yaw;
+                gait.turn_toward(yaw, dt);
+                for i in 0..=hz {
+                    let heading = gait.settle_seat(Some(bed), Some(0.), i == 0, dt);
+                    assert!(heading.is_none());
+                }
+                let release = gait.settle_seat(None, None, false, dt);
+                gait.face_action(None, release, None, true, dt);
+                assert_eq!((gait.seated, gait.sleep_blend), (0., 0.));
+                assert!((gait.visual_heading - yaw).abs() < 0.001);
+                // A real seat remains available immediately.
+                gait.settle_seat(None, Some(1.4), false, dt);
+                assert!((gait.seated - dt / 0.38).abs() < 0.001);
+            }
+        }
     }
 
     #[test]

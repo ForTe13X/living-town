@@ -382,6 +382,8 @@ pub(super) fn install_live(
     (root, origin): (Entity, Point),
     mounts: Mounts,
     commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    assets: &crate::assembly_view::ViewAssets,
 ) {
     let Some(fx) = world.active_non_grid_fixtures() else {
         return;
@@ -409,6 +411,11 @@ pub(super) fn install_live(
     for (at, mounted) in mounts {
         mounted.install_lights(commands, root, fx.door, at);
         let fit = mounted.fit;
+        if fit.model.chair.is_some() {
+            let palette =
+                finishes.get_or_insert_with(|| std::sync::Arc::new(kit::Finishes::new(&b)));
+            fit.install_chair(commands, (meshes, assets), root, fx.door, at, palette);
+        }
         if let Some(outlet) = water::Outlet::new(&fit) {
             live::install_one(commands, root, fx.door, at, outlet);
         }

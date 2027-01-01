@@ -53,6 +53,34 @@ pub(crate) struct HousingMarket {
 }
 
 impl Sandbox {
+    /// Keep sleeping space and assigned standing places free even during a shift away.
+    pub(crate) fn claimed_home_space(&self, building: Point, at: StoreyPosition) -> bool {
+        self.households()
+            .iter()
+            .filter(|h| h.building == building)
+            .any(|h| {
+                h.member_slots.contains(&at)
+                    || self.leased_home(building, h.home).is_some_and(|lease| {
+                        (0..h.size())
+                            .filter_map(|i| lease.rest_for(i))
+                            .any(|p| p == at || lease.extension(p) == Some(at))
+                    })
+            })
+    }
+
+    /// Only the edited floor plan and its routines depend on this placement.
+    pub(crate) fn refresh_home_floor(&mut self, building: Point, at: StoreyPosition) {
+        if let Some(entry) = self.routines.unit_index.buildings.get_mut(&building) {
+            entry.take();
+        }
+        self.routines
+            .home_leases
+            .retain(|_, lease| !lease.contains(at));
+        self.routines
+            .circuits
+            .retain(|_, plan| plan.home_building != building);
+    }
+
     pub(crate) fn survey_units_at(&self, building: Point) -> Vec<DwellingLot> {
         if !building.in_bounds() {
             return Vec::new();

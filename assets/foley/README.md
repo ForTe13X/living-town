@@ -6,14 +6,25 @@ We generated the original isolated takes with Sound for this project. The source
 
 | Bank | Contents in file order | Duration per take |
 | --- | --- | --- |
-| steps.wav | Four contacts per surface on oak, concrete, bare ground, gravel, steel, carpet, tile and grass | 320 ms |
+| steps.wav | Eight oak floor steps, four each on concrete, bare ground, gravel, steel, carpet and tile, then eight each on grass, timber stairs and woodland litter | 320 ms |
+| scuffs.wav | Two pairs of forefoot and heel turns per surface, in floor bank order | 240 ms |
 | doors.wav | Lever and spring latch, then door closing | 480 ms |
 | bathroom.wav | Clothing changes, valve and tap cycles, then two dry and two damp footfalls | 560 ms |
 | kitchen.wav | Drawer slide, packet, drawer stop, then four takes each of frying, simmering and spoon on dish | 560 ms |
-| handling.wav | Opening a bag, sleeve, page turn, wrapper, lifting goods, then the same lift with a landing | 560 ms |
+| handling.wav | Bag, sleeve, page turn, wrapper, lifting goods and stowing them, then separate lift and landing pairs for pencil, spool and book | 560 ms |
+| bedding.wav | Sitting, settling onto the pillow, rising, standing, extending and retracting the foot panel, then the padded stop | 560 ms |
 | atmosphere.wav | Four overlapping sections each of breeze, dawn, night, open rain, sheltered rain and quiet rooms | 2000 ms |
 
-Grass adds the brush of blades against clothing. The morning uses both groups of bird calls. The sheltered rain uses the same drops filtered through a closed window. The mixer overlaps 400 ms edges at equal power, independently of world speed.
+The floor and stair takes preserve the delay between heel and sole. A quiet layer of oak supplies the weight. Each surface cycles through all its recordings before reuse. Pausing to open a door or putting one foot on a landing preserves the sequence. Rewinding the clock or restoring a save starts it over.
+
+On a planted reversal the first brush follows the ball of the supporting
+shoe. The second follows the other heel at the exchange. Each uses a
+separate shoe scrape blended with the surface the walker just stood on.
+Turning leaves the cadence and next take of the walking steps intact.
+
+Grass combines a soft heel strike with the brush of blades. Woodlands add separate dry leaves under the same shoes. Paths and finished floors take precedence over ground cover.
+
+The morning uses both groups of bird calls. The sheltered rain uses the same drops filtered through a closed window. The mixer overlaps 400 ms edges at equal power, independently of world speed.
 
 The interior changes between quiet room tone and sheltered rain. A roof open to the sky keeps the outside sound. The recorder limits how much it can boost quiet rooms and sounds heard through walls so they stay behind nearby actions.
 
@@ -21,7 +32,11 @@ The pan and tap overlap 160 ms edges. The kitchen follows drawer travel, the typ
 
 The shelf lift and bag transfer share the same hand movement. Only the second has the impact of the item landing inside the bag. Keep its onset at sample 8,680 of the 24 kHz source so the sound follows the handoff in play.
 
-For a new edit, keep unedited takes outside Git. Name them `oak.wav`, `sole.wav`, `turf.wav`, `gravel.wav`, `iron.wav`, `wool.wav`, `tile.wav`, `rush.wav`, `fold.wav`, `bare.wav`, `latch.wav`, `shower.wav`, `basin.wav`, `breeze.wav`, `night.wav`, `rain.wav`, `room.wav`, `drawer.wav`, `parcel.wav`, `skillet.wav`, `simmer.wav`, `bubble.wav`, `plate.wav`, `bag.wav` and `page.wav`. Select new contact points in seconds in [the edit](../../tools/art/bake_foley.py) if using different takes. Rebuild with Python and NumPy.
+A direct shelf transfer plays at the hand's contact point. The pencil rolls, cotton brushes against a wooden spool and pages shift inside a closed cover. Putting each one back uses its own landing. Stock that drops into a shopping bag keeps the bag impact.
+
+The mattress and cloth follow the hip and shoulder loads of the occupied bed. Only a moving trundle plays the rails. The padded stop is a separate sound so the knock follows the last centimetres of the return even at different simulation speeds.
+
+For a new edit, keep unedited takes outside Git. Name them `oak.wav`, `board.wav`, `scuff.wav`, `stair.wav`, `sole.wav`, `turf.wav`, `gravel.wav`, `iron.wav`, `wool.wav`, `tile.wav`, `rush.wav`, `meadow.wav`, `forest.wav`, `fold.wav`, `bare.wav`, `latch.wav`, `shower.wav`, `basin.wav`, `breeze.wav`, `night.wav`, `rain.wav`, `room.wav`, `drawer.wav`, `parcel.wav`, `skillet.wav`, `simmer.wav`, `bubble.wav`, `plate.wav`, `bag.wav`, `page.wav`, `pencil.wav`, `spool.wav`, `volume.wav`, `bed.wav` and `frame.wav`. Select new contact points in seconds in [the edit](../../tools/art/bake_foley.py) if using different takes. Rebuild with Python and NumPy.
 
 ```
 python tools/art/bake_foley.py local/foley/takes assets/foley

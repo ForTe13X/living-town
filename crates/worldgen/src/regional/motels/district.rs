@@ -181,8 +181,7 @@ impl Approach {
             }
             _ => return None,
         };
-        let mut town = TownLots::new(w, self.a);
-        let mut candidates = Vec::new();
+        let mut frontages = Vec::new();
         for i in (start..end.min(self.route.len().saturating_sub(12))).step_by(stride) {
             let street = self.route[i];
             if program == MotelDistrictFit::SparseCollector
@@ -209,7 +208,7 @@ impl Approach {
                 } else {
                     Point::new(sign, 0)
                 };
-                let frontage = Frontage {
+                frontages.push(Frontage {
                     a: self.a,
                     other: self.other,
                     class: RoadClass::Collector,
@@ -217,16 +216,24 @@ impl Approach {
                     inward,
                     distance: i,
                     rooms,
-                };
-                let neighborhood =
-                    (program == MotelDistrictFit::TownCollector).then_some(&mut town);
-                if let Some(m) =
-                    catalogue.fit_program(w, protected, neighborhood, frontage, Some(program))
-                {
-                    candidates.push(m);
-                }
+                });
             }
         }
+        // A contested approach has to use the live catalogue. Until the
+        // choice is committed its frontages are independent. Retain route
+        // and side order while each worker reuses its neighborhood survey.
+        let candidates: Vec<_> = frontages
+            .into_par_iter()
+            .with_min_len(12)
+            .map_init(
+                || TownLots::new(w, self.a),
+                |town, frontage| {
+                    let neighborhood = (program == MotelDistrictFit::TownCollector).then_some(town);
+                    catalogue.fit_program(w, protected, neighborhood, frontage, Some(program))
+                },
+            )
+            .flatten()
+            .collect();
         let survey = NeighborSurvey::for_sites(w, &candidates);
         let scores: Vec<_> = candidates
             .into_par_iter()

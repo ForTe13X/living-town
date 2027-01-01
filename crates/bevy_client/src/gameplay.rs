@@ -470,6 +470,8 @@ pub(crate) fn advance_clock(
             if r.finish_pickup(&exp.world, time.delta_secs()) {
                 exp.shelf_reach = None;
                 exp.camera_snap = true;
+            } else if r.released(&exp.world) {
+                exp.shelf_reach = None;
             } else if let (Some((_, before)), Some((_, after))) =
                 (start, r.presentation(&exp.world))
                 && let Some(cue) = pickup_sound(
@@ -643,18 +645,25 @@ pub(super) enum StockTransfer {
 
 impl StockTransfer {
     fn cue(self, expedition: &Expedition, item: ItemKind) -> footfall_audio::Cue {
-        use footfall_audio::Cue;
+        use footfall_audio::{Cue, ShelfObject};
         use sandbox_world::interaction_fx::InteractionVerb;
         let handling =
             crate::sku_interaction_fx::sku_fx_for_item(item, InteractionVerb::Pickup, false, false)
                 .cue;
+        let setting_down = matches!(self, Self::Return);
+        // A carried bag has its own second impact. A direct shelf
+        // exchange ends at the object, including in shared storage.
+        let stow = handling == Cue::ShelfToBag
+            && !setting_down
+            && crate::character_cast::carries_shopping_bag(expedition);
+        if !stow && let Some(object) = ShelfObject::for_item(item) {
+            return Cue::Handle {
+                object,
+                setting_down,
+            };
+        }
         match handling {
-            Cue::ShelfToBag
-                if matches!(self, Self::Return)
-                    || !crate::character_cast::carries_shopping_bag(expedition) =>
-            {
-                Cue::ShelfHandling
-            }
+            Cue::ShelfToBag if !stow => Cue::ShelfHandling,
             cue => cue,
         }
     }
@@ -715,7 +724,7 @@ fn buy_loaf(
         .find_map(|(shelf, _)| shelf.pose(expedition, &bin))
         .or_else(|| {
             assembly_view::shelf_grip(&expedition.world, &bin, ItemKind::Bread).map(|p| {
-                Transform::from_translation(p).with_rotation(Quat::from_rotation_y(
+                Transform::from_translation(p.point).with_rotation(Quat::from_rotation_y(
                     -std::f32::consts::FRAC_PI_2 * (f32::from(bin.facing) - 1.),
                 ))
             })

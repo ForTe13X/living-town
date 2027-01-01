@@ -33,6 +33,7 @@ class CleanupTest(unittest.TestCase):
         movie = f".movie-{writer.pid}-123.partial.mp4"
         targets = [
             self.fixture(f"local/run/{movie}"),
+            self.fixture(f"local/evidence/visits/2026/morning/{movie}"),
             self.fixture(f"local/cache/region-42-v400-f1234abcd-legacy.bin.tmp.{writer.pid}.7"),
             self.fixture(f"local/cache/atlas-42-v400.bin.tmp.{writer.pid}.1.0123abcd"),
             self.fixture(f"local/cache/region-7-v215-archive-f00000002-legacy.bin.tmp.{writer.pid}.11"),
@@ -46,6 +47,8 @@ class CleanupTest(unittest.TestCase):
             self.fixture(f"local/run/.movie-{os.getpid()}-123.partial.mp4"),
             self.fixture(f"local/new/{movie}", days=0),
             self.fixture(f".worktrees/other/local/{movie}"),
+            self.fixture(f"local/run/.worktrees/other/{movie}"),
+            self.fixture(f"local/archive/.git/objects/{movie}"),
             self.fixture("local/run/completed.mp4"),
             self.fixture("local/run/user.partial.mp4"),
             self.fixture("local/cache/region-42-v400.bin"),

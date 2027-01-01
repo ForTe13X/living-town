@@ -12,7 +12,7 @@ use worldgen::{
 #[test]
 fn compact_programs_keep_the_v17_addresses_parcels_and_allocations() {
     let old = RegionalWorld::with_version(731, FRINGE_REGION_GENERATOR_VERSION).unwrap();
-    let new = RegionalWorld::new(731).unwrap();
+    let new = super::surveys::current(731);
     let replay = RegionalWorld::with_version(731, COMPACT_REGION_GENERATOR_VERSION).unwrap();
     assert_eq!(old.fringe_sites().len(), replay.fringe_sites().len());
     assert!(new.fringe_sites().len() >= 300);
@@ -124,7 +124,7 @@ fn every_compact_home_has_traversable_rooms_privacy_and_the_right_stairs() {
     let mut footprints = BTreeMap::<CompactHouseFamily, BTreeSet<_>>::new();
     let mut yard_doors = [0; 2];
     for seed in [42, 731, 20_261_117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = super::surveys::current(seed);
         for &site in world.fringe_sites() {
             let family = site.compact_family().unwrap();
             let (grade_area, room_count) = check_access(&world, site);

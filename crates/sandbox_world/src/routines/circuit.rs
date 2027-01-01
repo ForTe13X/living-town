@@ -405,9 +405,13 @@ impl Sandbox {
 
         let primary_home = home_slots[0];
         let home_pt = primary_home.point;
-        let household_home = self.household_of(id).map_or(primary_home, |hh| hh.home);
+        let (household_home, supply) = self
+            .household_of(id)
+            .map_or((primary_home, primary_home), |hh| {
+                (hh.home, hh.slot_for_member(0))
+            });
         let lease = self.home_lease(home_building, household_home);
-        for extra in lease.entry().positions() {
+        for extra in lease.entry().stops() {
             if home_slots.len() >= 4 {
                 break;
             }
@@ -420,10 +424,10 @@ impl Sandbox {
         // Slots are assigned once per household in bedroom-first order.
         // A nearest-bed query sends the entire family to the same anchor.
         let home_bed = self.assigned_rest(id).unwrap_or(primary_home);
-        // The fallback supply point belongs to the household, not
-        // whichever family member happens to wake up first.
-        let home_toilet = fixture(AffordanceKind::Toilet, household_home);
-        let home_vanity = fixture(AffordanceKind::Vanity, household_home);
+        // Everyone uses the same reachable supply point, even when
+        // the household's pantry address falls under a floor pot.
+        let home_toilet = fixture(AffordanceKind::Toilet, supply);
+        let home_vanity = fixture(AffordanceKind::Vanity, supply);
         let home_shower = fixture(AffordanceKind::Shower, home_vanity);
         let home_kitchen = fixture(
             AffordanceKind::Stove,

@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use worldgen::{
     BuildingKind, Feature, Point, Terrain,
-    regional::RegionalWorld,
     storeys::{FloorCellKind, plan_building},
 };
 
@@ -10,7 +9,7 @@ use worldgen::{
 fn farms_coast_and_workshop_programs_agree_with_streamed_tiles() {
     let mut observed_variants = BTreeSet::new();
     for seed in [42, 731, 20261117] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = super::surveys::current(seed);
         let mut variants = BTreeSet::new();
         let mut workshop_ids = BTreeSet::new();
         let mut fallback = 0;

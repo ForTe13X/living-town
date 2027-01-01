@@ -743,7 +743,7 @@ mod shelf_ticket_tests {
                 Cue::ShelfHandling,
                 Some(ItemKind::Bread),
             ),
-            ShelfReach::close_pickup(&world, Transform::from_translation(grip), &bin),
+            ShelfReach::close_pickup(&world, Transform::from_translation(grip.point), &bin),
         ] {
             assert!(reach.presents(sale));
             let mut other = sale;

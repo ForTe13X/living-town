@@ -25,6 +25,8 @@ pub(crate) struct HomeFloor {
     rest: std::sync::Arc<[Point]>,
     extensions: std::sync::Arc<[(Point, Point)]>,
     passages: std::sync::Arc<[Point]>,
+    // A pot can share a passage with a walker but cannot share a stopping place.
+    floor_pots: std::sync::Arc<[Point]>,
 }
 
 impl HomeFloor {
@@ -37,11 +39,17 @@ impl HomeFloor {
             rest: Default::default(),
             extensions: Default::default(),
             passages: Default::default(),
+            floor_pots: Default::default(),
         }
     }
 
     pub(crate) fn contains(&self, at: StoreyPosition) -> bool {
         self.level == at.level && self.points.binary_search(&at.point).is_ok()
+    }
+
+    pub(crate) fn stops(&self) -> impl Iterator<Item = StoreyPosition> + '_ {
+        self.positions()
+            .filter(|p| !self.floor_pots.contains(&p.point) && !self.passages.contains(&p.point))
     }
 
     pub(crate) fn positions(&self) -> impl Iterator<Item = StoreyPosition> + '_ {
@@ -113,37 +121,54 @@ impl HousingStock {
         let lease = lease.into();
         let floor = lease.entry();
         let level = floor.level;
+        let mut candidates = points
+            .into_iter()
+            .map(|point| StoreyPosition { point, level })
+            .filter(|&pos| {
+                pos.point != building
+                    && floor.contains(pos)
+                    && floor.passages.binary_search(&pos.point).is_err()
+                    && !self.occupied.contains(&pos)
+            });
         let mut slots = Vec::with_capacity(HOUSEHOLD_CAPACITY);
-        for point in points {
-            let pos = StoreyPosition { point, level };
-            if point == building
-                || !floor.contains(pos)
-                || floor.passages.binary_search(&point).is_ok()
-                || self.occupied.contains(&pos)
-                || slots.contains(&pos)
+        for pos in candidates.by_ref() {
+            if slots.contains(&pos)
+                || slots.is_empty() && self.pantry_addresses.contains(&pos.point)
             {
-                continue;
-            }
-            if slots.is_empty() && self.pantry_addresses.contains(&point) {
                 continue;
             }
             slots.push(pos);
             if slots.len() == HOUSEHOLD_CAPACITY {
-                let home = slots[0];
-                self.occupied.extend(slots.iter().copied());
-                self.pantry_addresses.insert(home.point);
-                self.units.push(DwellingLot {
-                    building,
-                    home,
-                    slots,
-                    district,
-                    beds,
-                    lease,
-                    site,
-                });
                 break;
             }
         }
+        if slots.len() < HOUSEHOLD_CAPACITY {
+            return;
+        }
+        // The first eligible address seeds the family and owns its pantry.
+        // Move only the members who need a different patch of floor.
+        let home = slots[0];
+        for i in 0..slots.len() {
+            if floor.floor_pots.contains(&slots[i].point) {
+                let Some(free) =
+                    candidates.find(|p| !floor.floor_pots.contains(&p.point) && !slots.contains(p))
+                else {
+                    return;
+                };
+                slots[i] = free;
+            }
+        }
+        self.occupied.extend(slots.iter().copied());
+        self.pantry_addresses.insert(home.point);
+        self.units.push(DwellingLot {
+            building,
+            home,
+            slots,
+            district,
+            beds,
+            lease,
+            site,
+        });
     }
 
     pub fn survey_town(
@@ -244,10 +269,10 @@ impl HousingStock {
             if level < 0 || (level > 0 && !storeys.stairs.iter().any(|s| s.upper.level == level)) {
                 return;
             }
-            let (access, beds) = access.entry(level).or_insert_with(|| {
+            let (access, beds, floor_pots) = access.entry(level).or_insert_with(|| {
                 let access = worldgen::furnishing::service::ServiceFloor::new(b, storeys, floor);
                 let beds = access.bed_places(world.seed(), world.generation_version());
-                (access, beds)
+                (access, beds, world.floor_pots(b, floor))
             });
             let mut options = Vec::new();
             let mut rest = 0usize;
@@ -291,6 +316,7 @@ impl HousingStock {
                         storeys,
                         floor,
                         beds,
+                        floor_pots.clone(),
                         options.iter().map(|&(_, y, x)| Point::new(x, y)).collect(),
                     ),
                 ),

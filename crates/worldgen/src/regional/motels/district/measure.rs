@@ -71,11 +71,10 @@ impl Footprint {
             .min()
             .unwrap_or(u32::MAX)
     }
-    fn roads(&self, w: &RegionalWorld, m: &MotelBuilding) -> (u32, u32) {
-        // The registered approach supplies an actual upper bound for every motel.
-        // Scan outward by concentric Chebyshev rings around `self.bounds` so `serving`
-        // tightens immediately and provably prunes all farther rings (100% bit-exact).
-        let mut nearest = self.distance2(m.street);
+    fn roads(&self, w: &RegionalWorld, street: Point, link: Option<[u32; 2]>) -> (u32, u32) {
+        // The approach bounds both distances. When ranking candidates we only
+        // need the nearest road, so any hit can also tighten the search radius.
+        let mut nearest = self.distance2(street);
         let mut serving = nearest;
         let border = (nearest as f64).sqrt().ceil() as i32 + 1;
         let visit = |p: Point, nearest: &mut u32, serving: &mut u32| {
@@ -85,7 +84,7 @@ impl Footprint {
             let gap = self.distance2(p);
             if gap < *serving && matches!(w.tile(p).terrain, Terrain::Road | Terrain::Bridge) {
                 *nearest = (*nearest).min(gap);
-                if w.road_link_covers(m.road[0], m.road[1], p) {
+                if link.is_none_or(|[from, to]| w.road_link_covers(from, to, p)) {
                     *serving = gap;
                 }
             }
@@ -216,11 +215,12 @@ impl NeighborSurvey {
             if seen.contains(&other.site.entrance) || !other.bounds.intersects(r.min, r.max) {
                 continue;
             }
-            let gap = Footprint::of(other)
+            // Each span is a solid rectangle of occupied unit squares.
+            let other = Footprint::of(other);
+            let gap = f
                 .spans
-                .into_iter()
-                .flat_map(points)
-                .map(|p| f.distance2(p))
+                .iter()
+                .flat_map(|&a| other.spans.iter().map(move |&b| rect_gap2(a, b)))
                 .min()
                 .unwrap_or(u32::MAX);
             near += usize::from(gap <= 50 * 50);
@@ -233,11 +233,15 @@ impl NeighborSurvey {
             {
                 continue;
             }
-            let gap = pts
-                .iter()
-                .map(|&p| f.distance2(p))
-                .min()
-                .unwrap_or(u32::MAX);
+            // Only these two bands matter. Once one room is in the inner
+            // band the rest of this building cannot change either count.
+            let mut gap = u32::MAX;
+            for &p in pts {
+                gap = gap.min(f.distance2(p));
+                if gap <= 50 * 50 {
+                    break;
+                }
+            }
             near += usize::from(gap <= 50 * 50);
             far += usize::from(gap <= 150 * 150);
         }
@@ -258,13 +262,14 @@ impl NeighborSurvey {
             MotelDistrictFit::SparseCollector => near == 1 && far <= 3,
         };
         // Keep the expensive road survey for sites that could actually win.
-        fits.then(|| program.error(f.roads(w, m).0, near, far))
+        fits.then(|| program.error(f.roads(w, m.street, None).0, near, far))
     }
 
     fn measure(&self, w: &RegionalWorld, m: &MotelBuilding) -> MotelDistrictMeasurements {
         let f = Footprint::of(m);
         let (near, far) = self.count(&f, m, &[]);
-        let (road_distance_squared, access_road_distance_squared) = f.roads(w, m);
+        let (road_distance_squared, access_road_distance_squared) =
+            f.roads(w, m.street, Some(m.road));
         MotelDistrictMeasurements {
             road_distance_squared,
             access_road_distance_squared,

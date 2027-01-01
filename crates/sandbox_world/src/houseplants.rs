@@ -6,7 +6,7 @@ use worldgen::{
     BuildingPlan, Point,
     furnishing::houseplants::{Houseplant, PlantMount, houseplants, placement},
     regional::HOUSEPLANT_REGION_GENERATOR_VERSION,
-    storeys::{BuildingStoreys, FloorEdgeKind, StoreyPosition, plan_building},
+    storeys::{BuildingStoreys, FloorEdgeKind, FloorPlan, StoreyPosition, plan_building},
 };
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -106,6 +106,27 @@ impl Sandbox {
         let Some(floor) = self.active_interior().and_then(|s| s.floor(level)) else {
             return vec![];
         };
+        self.placed_plants(b, floor)
+    }
+
+    // Survey the actual floor even when the player is in another district.
+    pub(crate) fn floor_pots(
+        &self,
+        b: &BuildingPlan,
+        floor: &FloorPlan,
+    ) -> std::sync::Arc<[Point]> {
+        if self.generation_version() < HOUSEPLANT_REGION_GENERATOR_VERSION {
+            return Default::default();
+        }
+        self.placed_plants(b, floor)
+            .into_iter()
+            .filter(|p| p.plant.mount == PlantMount::Floor)
+            .map(|p| p.plant.anchor)
+            .collect()
+    }
+
+    fn placed_plants(&self, b: &BuildingPlan, floor: &FloorPlan) -> Vec<PlacedPlant> {
+        let level = floor.level;
         let ledger = &self.plants;
         let mut result: Vec<_> = houseplants(self.seed(), self.generation_version(), b, floor)
             .into_iter()
@@ -188,6 +209,9 @@ impl Sandbox {
             plant: original,
         });
         self.plants.revision = self.plants.revision.wrapping_add(1);
+        if p.plant.mount == PlantMount::Floor {
+            self.refresh_home_floor(p.plant.building, at);
+        }
         true
     }
 
@@ -210,9 +234,17 @@ impl Sandbox {
             &p.plant,
             at.point,
         )?;
-        if target.mount == PlantMount::Floor && (self.player() == at.point || self.resident_at(at))
-        {
-            return None;
+        if target.mount == PlantMount::Floor {
+            let mut occupied = false;
+            self.agents
+                .for_each_neighbor(at.point.x, at.point.y, at.level, 0, |_, _| occupied = true);
+            if occupied
+                || self.player() == at.point
+                || self.floor_in_use(at.point, at.level)
+                || self.claimed_home_space(b.id, at)
+            {
+                return None;
+            }
         }
         Some(target)
     }
@@ -273,6 +305,9 @@ impl Sandbox {
         }
         self.plants.carried = None;
         self.plants.revision = self.plants.revision.wrapping_add(1);
+        if target.mount == PlantMount::Floor {
+            self.refresh_home_floor(target.building, at);
+        }
         true
     }
 

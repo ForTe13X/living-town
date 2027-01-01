@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from gauges import HEADER, MAGIC, TRIANGLE, VERTEX
+from gauges import HEADER, MAGIC, TRIANGLE, VERTEX, unpack_parts
 from joinery import FINISHES
 
 HERE = Path(__file__).resolve().parent
@@ -130,29 +130,6 @@ def pack_parts(parts):
         payload.extend(geometry)
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
     return HEADER.pack(MAGIC, len(encoded)) + encoded + payload
-
-
-def unpack_parts(kit):
-    if len(kit) < HEADER.size:
-        raise ValueError("Missing fitting header")
-    magic, size = HEADER.unpack_from(kit)
-    offset = HEADER.size + size
-    header = json.loads(kit[HEADER.size : offset])
-    if magic != MAGIC or header["finishes"] != [[k, v] for k, v in FINISHES.items()]:
-        raise ValueError("Unexpected fitting format")
-    parts = {}
-    for info in header["models"]:
-        name = info["name"]
-        end = (
-            offset + info["vertices"] * VERTEX.size + info["triangles"] * TRIANGLE.size
-        )
-        if name in parts or not offset < end <= len(kit):
-            raise ValueError(f"Invalid or duplicate fitting {name}")
-        parts[name] = info, kit[offset:end]
-        offset = end
-    if offset != len(kit):
-        raise ValueError("Trailing fitting data")
-    return parts
 
 
 def reuse_others(out, keys, selected):

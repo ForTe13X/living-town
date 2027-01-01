@@ -2525,7 +2525,6 @@ impl TierSim {
 pub struct Crowd4000FastPath {
     crowd_scratch: CrowdSteerScratch,
     doors: DoorwayQueueManager,
-    active_slots: Vec<usize>,
     neighbor_scratch: Vec<AgentId>,
 }
 
@@ -2542,7 +2541,6 @@ impl Crowd4000FastPath {
         Self {
             crowd_scratch: CrowdSteerScratch::with_capacity(cap),
             doors: DoorwayQueueManager::default(),
-            active_slots: Vec::with_capacity(cap),
             neighbor_scratch: Vec::with_capacity(64),
         }
     }
@@ -2555,7 +2553,17 @@ impl Crowd4000FastPath {
         agents: &mut AgentStore,
         max_agents: usize,
     ) -> CrowdStepStats {
-        self.step_tier0_frame_with_traverse(agents, max_agents, &[], |_, _| true)
+        let limit = agents.kinematics.len().min(max_agents);
+        let local = &mut agents.kinematics[..limit];
+        let stats = crate::nav::crowd_steer::step_open_ground(
+            local,
+            &mut self.doors,
+            &mut self.crowd_scratch,
+        );
+        if !local.is_empty() {
+            agents.spatial.rebuild(local);
+        }
+        stats
     }
 
     /// Execute one deterministic Tier-0 crowd step with custom tile traversal & vehicle yielding.
@@ -2584,7 +2592,6 @@ impl Crowd4000FastPath {
             |_| false,
             |_| {},
         );
-        let _ = &self.active_slots;
         agents.spatial.rebuild(&agents.kinematics[..limit]);
         stats
     }
@@ -2606,7 +2613,6 @@ impl Crowd4000FastPath {
     /// Total capacity bytes retained across internal reusable scratch buffers (`0` growth after warmup).
     pub fn scratch_capacity_bytes(&self) -> usize {
         self.crowd_scratch.heap_capacity_bytes()
-            + self.active_slots.capacity() * std::mem::size_of::<usize>()
             + self.neighbor_scratch.capacity() * std::mem::size_of::<AgentId>()
     }
 }
@@ -2693,6 +2699,14 @@ mod crowd4000_tests {
         );
         let nearby = fast_a.query_neighbors_near(&store_a, 20, 20, 0, 8);
         assert!(!nearby.is_empty());
+        // The bounds pass may reject dense storage well before the
+        // last resident. The lookup must still include the entire slice.
+        let tail = &store_a.kinematics()[3999];
+        assert!(
+            fast_a
+                .query_neighbors_near(&store_a, tail.pos_x, tail.pos_y, tail.level, 1)
+                .contains(&AgentId(3999))
+        );
 
         // Determinism check: second independent run produces bit-exact kinematics.
         let mut store_b = build_store();

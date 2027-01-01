@@ -72,7 +72,7 @@ impl Sandbox {
         };
         let here = self.agent_position(id);
         if !self.resident_at_home(id, here)
-            || !self.resident_in_reach(id, here, hh.home)
+            || !self.resident_in_reach(id, here, hh.slot_for_member(0))
             || self.resolve_non_grid_at(here.point).is_some()
         {
             return false;

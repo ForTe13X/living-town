@@ -38,6 +38,21 @@ def replace_tray(index, value):
 
 
 class WorkshopTest(unittest.TestCase):
+    def test_dining_chairs_carry_the_cushion_and_two_accessible_grips(self):
+        def miss(m):
+            m["chair"]["grips"][0][2] = 0
+
+        for name in ("dining", "breakfast_table", "side_chair"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "backrest"):
+                validate(edit_model(name, miss), catalogue())
+        for edit in [
+            lambda m: m.pop("chair"),
+            lambda m: m["chair"].update(vertex=0, triangle=0),
+            lambda m: m["chair"].update(pull=0),
+        ]:
+            with self.assertRaises(ValueError):
+                validate(edit_model("breakfast_table", edit), catalogue())
+
     def test_appliances_need_a_clear_rectangle_on_the_counter(self):
         # Both edits still pass a check on just the centre and radius.
         def overlap(m):

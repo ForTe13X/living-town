@@ -1905,49 +1905,41 @@ fn reap_child(mut child: Child) {
 }
 
 fn cue_to_sound_event_record(c: &SpatialCue) -> SoundEventRecord {
+    let foot = |shoe, ground| (SoundEventKind::Footstep, shoe, ground);
     let (kind, footwear_class, surface) = match c.spatial.sound.cue {
-        Cue::Step {
-            surface: Surface::Wood,
-            ..
-        }
-        | Cue::Stairs => (
-            SoundEventKind::Footstep,
+        Cue::Step { surface, .. } | Cue::Scuff { surface, .. } => match surface {
+            Surface::Wood | Surface::TimberStair => foot(
+                FootwearGaitClass::FlatDress,
+                AcousticSurfaceKind::OakParquet,
+            ),
+            Surface::Paved | Surface::Ceramic => foot(
+                FootwearGaitClass::MidHeel,
+                AcousticSurfaceKind::ParisianFlagstone,
+            ),
+            Surface::Earth | Surface::Gravel | Surface::Grass | Surface::Forest => foot(
+                FootwearGaitClass::BootAnkle,
+                AcousticSurfaceKind::AlpineScree,
+            ),
+            Surface::Metal => foot(
+                FootwearGaitClass::BootHeavy,
+                AcousticSurfaceKind::GraniteCobble,
+            ),
+            Surface::Carpet => foot(
+                FootwearGaitClass::SneakerAthletic,
+                AcousticSurfaceKind::OakParquet,
+            ),
+        },
+        Cue::Stairs => foot(
             FootwearGaitClass::FlatDress,
             AcousticSurfaceKind::OakParquet,
         ),
-        Cue::Step {
-            surface: Surface::Paved | Surface::Ceramic,
-            ..
-        }
-        | Cue::ClinicalStep(_) => (
-            SoundEventKind::Footstep,
+        Cue::ClinicalStep(_) => foot(
             FootwearGaitClass::MidHeel,
             AcousticSurfaceKind::ParisianFlagstone,
         ),
-        Cue::Step {
-            surface: Surface::Earth | Surface::Gravel | Surface::Grass,
-            ..
-        } => (
-            SoundEventKind::Footstep,
-            FootwearGaitClass::BootAnkle,
-            AcousticSurfaceKind::AlpineScree,
-        ),
-        Cue::Step {
-            surface: Surface::Metal,
-            ..
-        }
-        | Cue::MetalStairs => (
-            SoundEventKind::Footstep,
+        Cue::MetalStairs => foot(
             FootwearGaitClass::BootHeavy,
             AcousticSurfaceKind::GraniteCobble,
-        ),
-        Cue::Step {
-            surface: Surface::Carpet,
-            ..
-        } => (
-            SoundEventKind::Footstep,
-            FootwearGaitClass::SneakerAthletic,
-            AcousticSurfaceKind::OakParquet,
         ),
         Cue::Open
         | Cue::Close

@@ -813,12 +813,22 @@ fn road_level(w: &RegionalWorld, p: Point, allowed: Option<u32>) -> Option<u16> 
     if !w.stitched.as_ref()?.covers(p) {
         return None;
     }
-    let s = w.atlas.sample(p)?;
-    (!s.water
-        && s.settlement.is_none_or(|a| Some(a.id) == allowed)
-        && w.site_tile(p, s.elevation_m).is_none()
-        && w.compose(p, s, None).terrain == Terrain::Road)
-        .then_some(s.elevation_m)
+    // Covers has already settled the regional road. Test only the
+    // surfaces which can supersede it, keeping a farm drive drivable.
+    let land = w.atlas.land_at(p)?;
+    if land.settlement().is_some_and(|a| Some(a.id) != allowed) || w.bridge_deck_at(p) {
+        return None;
+    }
+    let height = land.elevation_m();
+    if w.site_tile(p, height).is_some()
+        || w.farmsteads
+            .as_ref()
+            .and_then(|f| f.tile(p))
+            .is_some_and(|t| t.terrain != Terrain::Road)
+    {
+        return None;
+    }
+    Some(height)
 }
 fn vacant(w: &RegionalWorld, p: Point, allowed: Option<u32>, crossing: bool) -> Option<u16> {
     let s = w.atlas.sample(p)?;

@@ -430,6 +430,42 @@ fn non_grid_role_lamp_spec(role: worldgen::regional::NonGridBuildingRole) -> (Co
     }
 }
 
+/// Bound the change in perceived brightness, even when an occupied room
+/// drops to a few percent of its daytime output. A paused simulation or a
+/// render-only update has no time to spend on the transition.
+#[derive(Clone, Copy)]
+struct RoomDimmer {
+    ratio: f32,
+    powered: bool,
+}
+
+impl RoomDimmer {
+    fn new(seconds: f32, powered: bool) -> Self {
+        // Six stops per second takes a 2% nightlight to full in just under
+        // a second, independently of frame rate and the fixture's wattage.
+        Self {
+            ratio: (6. * seconds).exp2(),
+            powered,
+        }
+    }
+
+    // An outage and a hidden source must cut immediately. Leave unchanged
+    // lights untouched so Bevy can skip extracting them again.
+    fn next(self, current: f32, target: f32) -> Option<f32> {
+        if current == target {
+            return None;
+        }
+        let next = if !self.powered || current <= 0. || target <= 0. {
+            target
+        } else if current < target {
+            (current * self.ratio).min(target)
+        } else {
+            (current / self.ratio).max(target)
+        };
+        (next != current).then_some(next)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sync_non_grid_lights(
     commands: &mut Commands,
@@ -654,18 +690,12 @@ pub(crate) fn sync_non_grid_lights(
             commands.entity(lamp.entity).insert(vis);
         }
     }
-    let dt = time.delta_secs();
-    let blend = if dt <= 1e-4 {
-        1.0
-    } else {
-        1.0 - (-dt * 8.0).exp()
-    };
+    let fade = RoomDimmer::new(time.delta_secs(), power_on);
     for (rank, lamp) in ng_state.lamps.iter().enumerate() {
         let scale = occupancy::town_scale(world, &lamp.beds, scale, night);
         if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
-            let target = lamp.lumens * scale;
-            if (light.intensity - target).abs() > 0.2 {
-                light.intensity += (target - light.intensity) * blend;
+            if let Some(next) = fade.next(light.intensity, lamp.lumens * scale) {
+                light.intensity = next;
             }
             let cast_shadow = scale > 0. && rank < tier.max_shadowed_interior_lamps().min(3);
             if light.shadow_maps_enabled != cast_shadow
@@ -678,18 +708,16 @@ pub(crate) fn sync_non_grid_lights(
         }
         if let Some(rect_entity) = lamp.rect_entity
             && let Ok(mut rect) = live_rects.get_mut(rect_entity)
+            && let Some(next) = fade.next(rect.intensity, lamp.rect_lumens * scale)
         {
-            let target = lamp.rect_lumens * scale;
-            if (rect.intensity - target).abs() > 0.2 {
-                rect.intensity += (target - rect.intensity) * blend;
-            }
+            rect.intensity = next;
         }
     }
     if let Some(probe_entity) = ng_state.probe
         && let Ok(mut probe) = live_probes.get_mut(probe_entity)
-        && (probe.intensity - target_probe).abs() > 0.5
+        && let Some(next) = fade.next(probe.intensity, target_probe)
     {
-        probe.intensity += (target_probe - probe.intensity) * blend;
+        probe.intensity = next;
     }
 }
 
@@ -1794,22 +1822,18 @@ pub(crate) fn update(
     if let Some(mask) = state.mask.as_mut() {
         mask.fade(time.delta_secs(), &mut shades);
     }
-    let blend = 1. - (-time.delta_secs() * 8.).exp();
+    let fade = RoomDimmer::new(time.delta_secs(), power_on);
     for lamp in &state.lamps {
-        if let Ok((mut light, _, _)) = live.get_mut(lamp.entity) {
-            let target = lamp.lumens * lamp.gain;
-            if (light.intensity - target).abs() > 0.2 {
-                let old = light.intensity;
-                light.intensity = old + (target - old) * blend;
-            }
+        if let Ok((mut light, _, _)) = live.get_mut(lamp.entity)
+            && let Some(next) = fade.next(light.intensity, lamp.lumens * lamp.gain)
+        {
+            light.intensity = next;
         }
         if let Some(rect_entity) = lamp.rect_entity
             && let Ok(mut rect) = live_rects.get_mut(rect_entity)
+            && let Some(next) = fade.next(rect.intensity, lamp.rect_lumens * lamp.gain)
         {
-            let target = lamp.rect_lumens * lamp.gain;
-            if (rect.intensity - target).abs() > 0.2 {
-                rect.intensity += (target - rect.intensity) * blend;
-            }
+            rect.intensity = next;
         }
     }
     for &(level, probe_entity) in &state.probes {
@@ -1830,8 +1854,8 @@ pub(crate) fn update(
             340.0
         };
         if let Ok(mut probe) = live_probes.get_mut(probe_entity) {
-            if (probe.intensity - target_probe).abs() > 0.5 {
-                probe.intensity += (target_probe - probe.intensity) * blend;
+            if let Some(next) = fade.next(probe.intensity, target_probe) {
+                probe.intensity = next;
             }
         } else {
             commands.queue(move |world: &mut bevy::prelude::World| {
@@ -1849,6 +1873,31 @@ pub(crate) fn update(
 mod tests {
     use super::*;
     use worldgen::storeys::{FloorCell, FloorEdge};
+
+    #[test]
+    fn occupied_lights_spend_only_elapsed_time_and_power_loss_is_immediate() {
+        let pause = RoomDimmer::new(0., true);
+        for (full, night) in [(48_000., 0.04), (5_760., 0.02), (340., 65. / 340.)] {
+            for (from, to) in [(full, full * night), (full * night, full)] {
+                for fps in [15, 30, 60, 120] {
+                    let fade = RoomDimmer::new(1. / fps as f32, true);
+                    let mut now = from;
+                    for i in 1..=fps {
+                        assert!(pause.next(now, to).is_none());
+                        now = fade.next(now, to).unwrap_or(now);
+                        let stops = (to / from).log2();
+                        let budget = 6. * i as f32 / fps as f32;
+                        let expected = stops.clamp(-budget, budget);
+                        assert!(((now / from).log2() - expected).abs() < 1e-4);
+                    }
+                    assert_eq!(now, to);
+                    assert!(fade.next(now, to).is_none());
+                }
+            }
+        }
+        assert_eq!(pause.next(120., 0.), Some(0.));
+        assert_eq!(RoomDimmer::new(0., false).next(340., 45.), Some(45.));
+    }
 
     #[test]
     fn only_hospital_patient_rooms_get_the_shadowed_bedside_lamps() {

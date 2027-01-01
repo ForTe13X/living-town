@@ -70,7 +70,7 @@ fn check_recline(roll: bool) {
     let mut overhead = f32::INFINITY;
     for (x, y) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
         let front = Vec3::new(x as f32, 0., y as f32);
-        for height in [0.89, 1., 1.13] {
+        for height in [0.89, 0.90, 1., 1.13] {
             for tick in 0..=120 {
                 let progress = tick as f32 / 120.;
                 let bed = BedMotion::sample(Point::new(x, y), progress, roll);
@@ -83,6 +83,7 @@ fn check_recline(roll: bool) {
                 let q = Quat::from_rotation_y(pose.root_yaw);
                 let center = front + pose.root_offset;
                 for right in [false, true] {
+                    hand_clearance(&pose, right, bed, height);
                     let ([_, _, ankle], axes) = leg_chain(&pose, right);
                     let ankle = center + q * ankle * height;
                     for p in footing::sole(ankle, q * axes, right, height) {
@@ -146,6 +147,48 @@ fn check_recline(roll: bool) {
     assert!((-0.001..0.002).contains(&closest));
 }
 
+// Inspect the propagated elbow, wrist and index in the same coordinates
+// as the frame. A target at knee height need not mean a clear forearm.
+fn hand_clearance(
+    pose: &PlayerCc0Pose,
+    right: bool,
+    bed: crate::assembly_view::BedMotion,
+    height: f32,
+) {
+    let i = usize::from(right);
+    let sign = if right { -1. } else { 1. };
+    let q = Quat::from_rotation_y(pose.root_yaw);
+    let (base, axes) = chest(pose);
+    let upper = pose.upper_arm_dir[i];
+    let (_, _, fore) = skin::aim_arm(right, pose.clavicle_lift[i], upper, pose.forearm_dir[i]);
+    let elbow = base + axes * (raised_shoulder(sign, pose.clavicle_lift[i]) + upper * UPPER);
+    let wrist = elbow + axes * fore * Vec3::Y * FORE;
+    let finger = q.inverse() * (pad(pose, right) - pose.root_offset);
+    let ([hip, knee, ankle], _) = leg_chain(pose, right);
+    for (p, radius) in [
+        (elbow, 0.09),
+        (elbow.midpoint(wrist), 0.09),
+        (wrist, 0.09),
+        (finger, 0.03),
+    ] {
+        let world = pose.root_offset + q * p * height;
+        assert!(
+            world.y - bed.mesh_top(world).unwrap_or(0.) > 0.03,
+            "hand in frame at {} {world:?}",
+            bed.phase
+        );
+        for (a, b) in [(hip, knee), (knee, ankle)] {
+            let axis = b - a;
+            let t = ((p - a).dot(axis) / axis.length_squared()).clamp(0., 1.);
+            assert!(
+                p.distance(a + axis * t) > radius,
+                "forearm through leg at {} {p:?}",
+                bed.phase
+            );
+        }
+    }
+}
+
 #[test]
 fn fixed_beds_clear_turning_shoes_and_support_head_and_heels() {
     use crate::{assembly_view::BedMotion, explorer_figure::footing};
@@ -158,8 +201,11 @@ fn fixed_beds_clear_turning_shoes_and_support_head_and_heels() {
             (1.13, std::f32::consts::PI),
             (1.13, -0.7),
         ] {
-            for tick in 0..=60 {
-                let phase = tick as f32 / 60.;
+            const N: usize = 120;
+            let mut previous: Option<[Vec3; 2]> = None;
+            let mut steps = 0;
+            for tick in 0..=N {
+                let phase = tick as f32 / N as f32;
                 let mut bed = sample;
                 bed.phase = phase;
                 let mut pose = PlayerCc0Pose {
@@ -171,8 +217,11 @@ fn fixed_beds_clear_turning_shoes_and_support_head_and_heels() {
                 let q = Quat::from_rotation_y(pose.root_yaw);
                 let at = |p: Vec3| pose.root_offset + q * p * height;
                 let gap = |p: Vec3| bed.mesh_top(p).map_or(f32::INFINITY, |y| p.y - y);
+                let mut feet = [Vec3::ZERO; 2];
                 for right in [false, true] {
                     let ([_, knee, ankle], axes) = leg_chain(&pose, right);
+                    feet[usize::from(right)] = at(ankle);
+                    hand_clearance(&pose, right, bed, height);
                     assert!(gap(at(knee)) > 0.06, "knee {case} {height} {tick}");
                     let mut heel = f32::INFINITY;
                     for p in footing::sole(at(ankle), q * axes, right, height) {
@@ -183,22 +232,84 @@ fn fixed_beds_clear_turning_shoes_and_support_head_and_heels() {
                         heel = heel.min(gap(p));
                     }
                     assert!(heel >= -0.001, "foot {case} {height} {tick} {heel}");
-                    if tick == 60 {
+                    if tick == N {
                         assert!(heel < 0.003, "unsupported foot {case} {height} {heel}");
                     }
                 }
+                if let Some(last) = previous {
+                    let distance = [0, 1].map(|i| feet[i].distance(last[i]));
+                    assert!(
+                        distance[0].max(distance[1]) < 0.18,
+                        "foot jump {case} {height} {tick} {distance:?}"
+                    );
+                    if pose.lock_feet {
+                        steps += 1;
+                        assert!(
+                            distance[0].min(distance[1]) < 0.002,
+                            "skating {case} {height} {tick} {distance:?}"
+                        );
+                    }
+                }
+                previous = Some(feet);
                 let skull = OCCIPUT
                     .into_iter()
                     .map(|sample| gap(at(head_point(&pose, sample))))
                     .fold(f32::INFINITY, f32::min);
                 assert!(skull >= 0., "head {case} {height} {tick} {skull}");
-                if tick == 60 {
+                if tick == N {
                     assert!(skull < 0.003, "unsupported head {case} {height} {skull}");
+                }
+            }
+            assert!(steps > 5, "no walking approach");
+        }
+    }
+    assert!(count >= 3 * 8);
+}
+
+#[test]
+fn a_carriage_turn_plants_a_heel_before_sitting_and_lets_the_hand_follow_the_knee() {
+    use crate::{assembly_view::BedMotion, explorer_figure::footing};
+    let mut bed = BedMotion::sample(worldgen::Point::new(0, 1), 0., false);
+    let heel = footing::Rocker::contact_marks()[0];
+    let hz = 120.;
+    for height in [0.89, 0.90, 1., 1.13] {
+        for angle in [-3.1, -1.5, 0., 2.6] {
+            let mut soles = [Vec3::ZERO; 2];
+            let mut fingertips = [Vec3::ZERO; 2];
+            let mut speed = [Vec3::ZERO; 2];
+            for frame in 0..=(bed.seconds() * hz) as usize {
+                bed.phase = frame as f32 / (bed.seconds() * hz);
+                let mut pose = PlayerCc0Pose {
+                    root_yaw: bed.contact.yaw + angle,
+                    ..default()
+                };
+                recline(&mut pose, bed, height);
+                let q = Quat::from_rotation_y(pose.root_yaw);
+                let mut slide = f32::INFINITY;
+                for i in 0..2 {
+                    let right = i == 1;
+                    let ([_, _, ankle], axes) = leg_chain(&pose, right);
+                    let at = pose.root_offset + q * (ankle + axes * heel) * height;
+                    if at.y.abs() < 0.025 && soles[i].y.abs() < 0.025 {
+                        slide = slide.min((soles[i] - at).xz().length() * hz);
+                    }
+                    soles[i] = at;
+                    let hand = pose.root_offset + (pad(&pose, right) - pose.root_offset) * height;
+                    let v = (hand - fingertips[i]) * hz;
+                    if frame > 1 {
+                        let accel = v.distance(speed[i]) * hz;
+                        assert!(accel < 70., "{height} {angle} {frame} hand {i} {accel}");
+                    }
+                    fingertips[i] = hand;
+                    speed[i] = v;
+                }
+                if frame > 0 && bed.transfer().sit < 0.10 {
+                    assert!(slide < 0.09, "{height} {angle} {frame} heel {slide}");
+                    assert_eq!(bed.runner().unwrap().0, 0.);
                 }
             }
         }
     }
-    assert!(count >= 3 * 8);
 }
 
 #[test]

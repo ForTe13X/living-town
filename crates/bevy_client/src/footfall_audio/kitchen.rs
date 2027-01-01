@@ -139,12 +139,19 @@ mod tests {
     use worldgen::Point;
 
     fn lease(task: MealTask, elapsed: f64) -> FixtureUse {
+        timed(
+            task,
+            elapsed,
+            if matches!(task, MealTask::Collect(_)) {
+                3
+            } else {
+                8
+            },
+        )
+    }
+
+    fn timed(task: MealTask, elapsed: f64, total_ticks: u16) -> FixtureUse {
         let site = Point::new(-23, 45);
-        let total_ticks = if matches!(task, MealTask::Collect(_)) {
-            3
-        } else {
-            8
-        };
         let duration = sandbox_world::WORLD_TICK * u32::from(total_ticks);
         let elapsed = Duration::from_secs_f64(elapsed);
         FixtureUse {
@@ -166,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn one_pickup_and_three_spoon_lifts_per_meal_at_every_refresh_rate() {
+    fn one_pickup_and_one_sound_per_spoon_lift_at_every_refresh_rate() {
         let owner = (AgentId(3), 0);
         for hz in [15, 30, 60, 144, 240] {
             let mut listener = Listener::default();
@@ -195,10 +202,30 @@ mod tests {
                 assert!(cooked.iter().all(|cue| takes.contains(cue)));
                 assert!(cooked.windows(2).all(|p| p[0] != p[1]));
             }
-            assert_eq!(
-                play(MealTask::Eat(ItemKind::PreparedBreakfast), 12.),
-                Kitchen::SPOON[..3]
-            );
+            // The short breakfast includes both chair transfers. Longer
+            // services have room for more bites. Never replay a scoop.
+            for (ticks, bites) in [(8, 1), (12, 3), (18, 5)] {
+                let mut table = Listener::default();
+                let sounds = (0..hz * 12)
+                    .filter_map(|i| {
+                        let now = f64::from(i) / f64::from(hz);
+                        let task = MealTask::Eat(ItemKind::PreparedBreakfast);
+                        let user = timed(task, now, ticks);
+                        let held = (!user.timing.remaining.is_zero()).then_some(user);
+                        table.advance(owner, held, now)
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    sounds,
+                    Kitchen::SPOON
+                        .iter()
+                        .copied()
+                        .cycle()
+                        .take(bites)
+                        .collect::<Vec<_>>(),
+                    "{ticks} ticks at {hz} Hz"
+                );
+            }
         }
     }
 

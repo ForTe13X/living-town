@@ -142,6 +142,8 @@ struct Berth {
 }
 
 fn fit_district(world: &RegionalWorld, district: &UrbanDistrict) -> Option<BusLoop> {
+    let corners = street_corners(district)?;
+    let mut survey = WalkSurvey::new(world, district);
     let mut entrances: Vec<_> = district
         .parcels
         .iter()
@@ -175,10 +177,12 @@ fn fit_district(world: &RegionalWorld, district: &UrbanDistrict) -> Option<BusLo
                 && world.tile(e.target).feature == Some(Feature::Door)
                 && world.building_id_at(e.target) == Some(e.target)
         })
-        .map(|e| (e, walk_graph(world, district, e.approach, WALK_METRES)))
+        .map(|e| (e, survey.routes(e.approach, WALK_METRES)))
         .collect();
 
-    let corners = street_corners(district)?;
+    // Overlapping circuit candidates can traverse the same kerb in
+    // the same direction. The lane index belongs to this candidate.
+    let mut kerbs = FxHashMap::default();
     let mut ground_cache = FxHashMap::default();
     let mut ground = |p| {
         *ground_cache.entry(p).or_insert_with(|| {
@@ -201,7 +205,14 @@ fn fit_district(world: &RegionalWorld, district: &UrbanDistrict) -> Option<BusLo
                         .iter()
                         .enumerate()
                         .filter_map(|(i, &p)| {
-                            fit_berth(world, district, p, i, circuit.straight_berth(i)?)
+                            let forward = circuit.straight_berth(i)?;
+                            let berth = (*kerbs
+                                .entry((p, forward))
+                                .or_insert_with(|| fit_berth(world, district, p, i, forward)))?;
+                            Some(Berth {
+                                lane_index: i,
+                                ..berth
+                            })
                         })
                         .collect();
                     let stops = stop_pair(&berths, &approaches, lane.len())?;
@@ -356,28 +367,60 @@ pub(super) fn walk_graph(
     start: Point,
     limit: usize,
 ) -> Walk {
-    let mut routes = BTreeMap::from([(start, (0, start))]);
-    let mut queue = VecDeque::from([start]);
-    while let Some(p) = queue.pop_front() {
-        let metres = routes[&p].0;
-        if metres == limit {
-            continue;
-        }
-        for turn in CARDINAL {
-            let next = shift(p, turn, 1);
-            if routes.contains_key(&next) || !pedestrian_surface(world, district, next) {
-                continue;
-            }
-            if grade(world, p)
-                .zip(grade(world, next))
-                .is_some_and(|(a, b)| a.abs_diff(b) <= 1)
-            {
-                routes.insert(next, (metres + 1, p));
-                queue.push_back(next);
-            }
+    WalkSurvey::new(world, district).routes(start, limit)
+}
+
+/// Pedestrian access sees the district exactly as it stood when this
+/// transport layer was fitted. Share both open and blocked tiles across
+/// entrances, never across a change in paving, services or obstructions.
+pub(super) struct WalkSurvey<'a> {
+    world: &'a RegionalWorld,
+    district: &'a UrbanDistrict,
+    access: FxHashMap<Point, Option<u16>>,
+}
+
+impl<'a> WalkSurvey<'a> {
+    pub(super) fn new(world: &'a RegionalWorld, district: &'a UrbanDistrict) -> Self {
+        Self {
+            world,
+            district,
+            access: FxHashMap::default(),
         }
     }
-    routes
+
+    pub(super) fn routes(&mut self, start: Point, limit: usize) -> Walk {
+        // The signed approach is a valid origin even when it is not a
+        // pedestrian through tile. Every subsequent tile must be open.
+        let mut routes = BTreeMap::from([(start, (0, start))]);
+        let Some(h) = grade(self.world, start) else {
+            return routes;
+        };
+        let mut queue = VecDeque::from([(start, 0, h)]);
+        while let Some((p, metres, h)) = queue.pop_front() {
+            if metres == limit {
+                continue;
+            }
+            for turn in CARDINAL {
+                let next = shift(p, turn, 1);
+                if routes.contains_key(&next) {
+                    continue;
+                }
+                let level = self.access.entry(next).or_insert_with(|| {
+                    if !pedestrian_surface(self.world, self.district, next) {
+                        return None;
+                    }
+                    grade(self.world, next)
+                });
+                if let Some(z) = *level
+                    && h.abs_diff(z) <= 1
+                {
+                    routes.insert(next, (metres + 1, p));
+                    queue.push_back((next, metres + 1, z));
+                }
+            }
+        }
+        routes
+    }
 }
 
 fn pedestrian_surface(world: &RegionalWorld, district: &UrbanDistrict, p: Point) -> bool {

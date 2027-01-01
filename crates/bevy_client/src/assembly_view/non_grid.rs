@@ -6728,7 +6728,15 @@ pub(crate) fn sync_active_non_grid_interior(
     active.anchor_origin = Some(anchor_origin);
     active.fixture_count = mounts.len();
     if let Some(key) = desired_key {
-        interior::install_live(world, key, (root, anchor_origin), mounts, &mut commands);
+        interior::install_live(
+            world,
+            key,
+            (root, anchor_origin),
+            mounts,
+            &mut commands,
+            &mut meshes,
+            &assets,
+        );
         interior::drives::install(
             world,
             key,

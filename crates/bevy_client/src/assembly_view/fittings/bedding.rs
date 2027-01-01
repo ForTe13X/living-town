@@ -27,6 +27,8 @@ pub(crate) struct BedMotion {
 #[derive(Clone, Copy)]
 pub(crate) struct GettingUp {
     pub motion: BedMotion,
+    /// The world may have accepted a step before the physical rise.
+    pub planted: worldgen::Point,
     actor: AgentId,
     position: worldgen::storeys::StoreyPosition,
     pub(super) roll: Option<bedroll::Spread>,
@@ -34,6 +36,46 @@ pub(crate) struct GettingUp {
 }
 
 const TRANSFER_SECONDS: f32 = 1.84;
+// A pull-out bed has no approach aisle. Transfer weight between
+// boots on the landing before the hips travel back onto the seat.
+const TURN_SECONDS: f32 = 0.54;
+const DAYBED_SECONDS: f32 = TURN_SECONDS + TRANSFER_SECONDS;
+
+/// Fraction after the change of footing. Both the animated frame
+/// and the body use this clock, including when the action reverses.
+pub(super) fn seated_phase(t: f32) -> f32 {
+    ((t * DAYBED_SECONDS - TURN_SECONDS) / TRANSFER_SECONDS).clamp(0., 1.)
+}
+
+/// The occupied room supplies the sitting edge. The approach follows the
+/// aisle to its open side before entering a recess.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BedEntry {
+    pub seat: Vec3,
+    pub via: Vec3,
+    pub stand: Vec3,
+    pub turn: f32,
+    pub boundary: f32,
+}
+
+impl BedEntry {
+    fn approach_seconds(self) -> f32 {
+        // Time for the initial pivot, plus short steps around the frame.
+        0.68 + 0.91 * (self.via.length() + self.via.distance(self.stand))
+    }
+    fn duration(self) -> f32 {
+        self.approach_seconds() + (1. - BedMotion::SIT_START) * TRANSFER_SECONDS
+    }
+    pub(crate) fn phase(self, t: f32) -> f32 {
+        let elapsed = self.duration() * t;
+        let approach = self.approach_seconds();
+        if elapsed < approach {
+            elapsed * BedMotion::SIT_START / approach
+        } else {
+            (BedMotion::SIT_START + (elapsed - approach) / TRANSFER_SECONDS).min(1.)
+        }
+    }
+}
 
 impl GettingUp {
     pub(crate) fn capture(exp: &crate::Expedition) -> Option<Self> {
@@ -51,6 +93,7 @@ impl GettingUp {
         Some(Self {
             motion,
             actor,
+            planted: world.player(),
             position: world.agent_position(actor),
             roll: bedroll::Spread::for_actor(world, actor),
             carriage: matches!(motion.support, Support::Carriage)
@@ -79,12 +122,12 @@ impl GettingUp {
     pub(crate) fn follow_step(mut self, exp: &mut crate::Expedition) -> f32 {
         self.position = exp.world.agent_position(self.actor);
         exp.getting_up = Some(self);
-        self.motion.phase * TRANSFER_SECONDS
+        self.motion.phase * self.motion.seconds()
     }
 
     pub(crate) fn advance(exp: &mut crate::Expedition, dt: f32) {
         exp.getting_up = Self::current(exp).and_then(|mut exit| {
-            exit.motion.phase -= dt / TRANSFER_SECONDS;
+            exit.motion.phase -= dt / exit.motion.seconds();
             (exit.motion.phase > 0.).then_some(exit)
         });
     }
@@ -102,21 +145,36 @@ impl GettingUp {
     }
 }
 
-pub(super) fn phase(ticks: u16, fraction: f32) -> f32 {
+pub(super) fn daybed_phase(ticks: u16, fraction: f32) -> f32 {
+    transfer_phase(ticks, fraction, DAYBED_SECONDS)
+}
+
+fn transfer_phase(ticks: u16, fraction: f32, seconds: f32) -> f32 {
     let duration = f32::from(ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32();
-    (fraction.min(1. - fraction) * duration / (duration * 0.34).min(TRANSFER_SECONDS)).clamp(0., 1.)
+    (fraction.min(1. - fraction) * duration / (duration * 0.34).min(seconds)).clamp(0., 1.)
+}
+
+fn sleep_clock(world: &Sandbox, actor: AgentId) -> Option<(u16, f32)> {
+    let action = world.agent_routine(actor)?.active_atomic.as_ref()?;
+    (action.kind == AtomicKind::Sleep)
+        .then(|| (action.total_ticks, action.timing(world).fraction()))
 }
 
 pub(crate) fn sleep_phase(world: &Sandbox, actor: AgentId) -> Option<f32> {
-    let action = world.agent_routine(actor)?.active_atomic.as_ref()?;
-    if action.kind != AtomicKind::Sleep {
-        return None;
-    }
-    Some(phase(action.total_ticks, action.timing(world).fraction()))
+    let (ticks, fraction) = sleep_clock(world, actor)?;
+    // Eyes close on the recline, including a longer walk to the open side.
+    Some(at_bed(world, actor, ticks, fraction).map_or_else(
+        || transfer_phase(ticks, fraction, TRANSFER_SECONDS),
+        |bed| bed.transfer().phase,
+    ))
 }
 
 pub(crate) fn bed_motion(world: &Sandbox, actor: AgentId) -> Option<BedMotion> {
-    let phase = sleep_phase(world, actor)?;
+    let (ticks, fraction) = sleep_clock(world, actor)?;
+    at_bed(world, actor, ticks, fraction)
+}
+
+fn at_bed(world: &Sandbox, actor: AgentId, ticks: u16, fraction: f32) -> Option<BedMotion> {
     let support = if world.agent_bedroll(actor).is_some() {
         Support::Roll
     } else {
@@ -127,7 +185,9 @@ pub(crate) fn bed_motion(world: &Sandbox, actor: AgentId) -> Option<BedMotion> {
         if world.active_non_grid_fixtures().is_some() {
             let (contact, fit, access) =
                 crate::assembly_view::non_grid::interior::town_body(world, actor)?;
-            return BedMotion::installed(contact, fit, access, phase);
+            let mut bed = BedMotion::installed(contact, fit, access, 0.)?;
+            bed.phase = transfer_phase(ticks, fraction, bed.seconds());
+            return Some(bed);
         }
         ad.standing()?;
         Support::Carriage
@@ -135,7 +195,11 @@ pub(crate) fn bed_motion(world: &Sandbox, actor: AgentId) -> Option<BedMotion> {
     let contact = contact::body_contact_for(world, actor).filter(|s| s.sleep)?;
     Some(BedMotion {
         contact,
-        phase,
+        phase: if matches!(support, Support::Carriage) {
+            daybed_phase(ticks, fraction)
+        } else {
+            transfer_phase(ticks, fraction, TRANSFER_SECONDS)
+        },
         support,
     })
 }
@@ -164,7 +228,102 @@ impl Support {
     }
 }
 
+/// Weight on the hip and pillow, measured on the same transfer used by
+/// the skeleton. An installed bed can have a variable approach time.
+pub(crate) struct Transfer {
+    pub entry: Option<BedEntry>,
+    pub turn: Option<f32>,
+    pub phase: f32,
+    pub sit: f32,
+    pub lean: f32,
+}
+
 impl BedMotion {
+    pub(crate) const SIT_START: f32 = 0.292;
+    pub(crate) const LEGROOM: f32 = 0.461;
+
+    pub(crate) fn seconds(self) -> f32 {
+        match self.support {
+            Support::Carriage => DAYBED_SECONDS,
+            _ => self.entry().map_or(TRANSFER_SECONDS, BedEntry::duration),
+        }
+    }
+
+    pub(crate) fn transfer(self) -> Transfer {
+        let entry = self.entry();
+        let (turn, phase) = if matches!(self.support, Support::Carriage) {
+            (
+                Some((self.phase * DAYBED_SECONDS / TURN_SECONDS).clamp(0., 1.)),
+                seated_phase(self.phase),
+            )
+        } else {
+            (
+                None,
+                entry.map_or(self.phase, |route| route.phase(self.phase)),
+            )
+        };
+        let stage = |a: f32, b: f32| {
+            let x = ((phase - a) / (b - a)).clamp(0., 1.);
+            x * x * (3. - 2. * x)
+        };
+        let (sit, lean) = if entry.is_some() {
+            (stage(Self::SIT_START, 0.51), stage(0.64, 0.95))
+        } else {
+            (stage(0., 0.362), stage(0.32, 0.86))
+        };
+        Transfer {
+            entry,
+            turn,
+            phase,
+            sit,
+            lean,
+        }
+    }
+
+    /// Fraction of rail travel and local position of the moving panel.
+    pub(crate) fn runner(self) -> Option<(f32, Vec3)> {
+        let (_, leaf) = self.support.panels(self.phase);
+        let (_, offset) = leaf?;
+        Some((
+            trundle::slide(self.phase),
+            Quat::from_rotation_y(self.contact.yaw) * offset,
+        ))
+    }
+
+    /// Preserve the approach bearing until the last planted step. From
+    /// that point on, leaving the bed starts facing the open side.
+    pub(crate) fn seated_heading(self) -> Option<f32> {
+        match self.entry() {
+            Some(route) => (route.phase(self.phase) >= Self::SIT_START)
+                .then_some(self.contact.yaw + route.turn),
+            None if matches!(self.support, Support::Carriage) => {
+                (self.phase * DAYBED_SECONDS >= TURN_SECONDS).then_some(self.contact.yaw)
+            }
+            None => (self.phase >= 0.18).then_some(self.contact.yaw),
+        }
+    }
+
+    /// Remaining lift of the same panel that supports the heels. Follow
+    /// the surveyed height whether it is being raised or lowered.
+    pub(crate) fn to_rise(self) -> f32 {
+        if matches!(self.support, Support::Carriage) {
+            trundle::extension(1.).y - trundle::extension(self.phase).y
+        } else {
+            0.
+        }
+    }
+    /// A guard can continue above the quilt at the foot of a trolley.
+    pub(crate) fn foot_bar(self) -> f32 {
+        if let Support::Fixed {
+            panel: (piece, _), ..
+        } = self.support
+        {
+            Surface::get(piece).foot_bar
+        } else {
+            0.
+        }
+    }
+
     pub(crate) fn standing_height(self) -> f32 {
         if matches!(self.support, Support::Roll) {
             self.contact.offset.y
@@ -194,7 +353,7 @@ impl BedMotion {
     /// Resolve the open edge from the accepted access point. Keep the
     /// turn near the foot of the bed so a raised side rail or an occupied
     /// bedside table does not sit between the person and the mattress.
-    pub(crate) fn entry(self) -> Option<(Vec3, f32, f32)> {
+    pub(crate) fn entry(self) -> Option<BedEntry> {
         let Support::Fixed {
             panel: (piece, origin),
             access,
@@ -222,11 +381,17 @@ impl BedMotion {
         } else {
             origin.x * toward.x.signum() + 0.5 * f32::from(panel.footprint[0]) * MM
         };
-        Some((
-            Quat::from_rotation_y(self.contact.yaw) * local,
-            yaw,
+        let seat = Quat::from_rotation_y(self.contact.yaw) * local;
+        let outward = Quat::from_rotation_y(self.contact.yaw + yaw) * Vec3::Z;
+        let stand = seat + outward * Self::LEGROOM;
+        let via = stand - outward * stand.dot(outward).min(0.);
+        Some(BedEntry {
+            seat,
+            turn: yaw,
+            stand,
+            via,
             boundary,
-        ))
+        })
     }
 
     fn installed(

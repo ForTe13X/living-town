@@ -4,8 +4,12 @@
 //! still applies doors, parked vehicles, occupancy and taken supplies.
 use crate::{Sandbox, Tile, WorldSource, nav::BoundedLru};
 use parking_lot::Mutex;
+use std::hash::Hash;
 use std::sync::{Arc, OnceLock};
-use worldgen::Point;
+use worldgen::{
+    Point,
+    storeys::{FloorEdge, StoreyPosition},
+};
 
 const SIDE: i32 = 8;
 const SHARDS: usize = 32;
@@ -29,13 +33,62 @@ struct Cell {
 type Page = [Cell; (SIDE * SIDE) as usize];
 type Pages = Mutex<BoundedLru<Key, Arc<Page>>>;
 
+const EDGES: usize = 16_384;
+const LATCHES: usize = 2_048;
+type Link = (StoreyPosition, Point, Option<Point>);
+type Memo<K, V> = OnceLock<Mutex<BoundedLru<K, V>>>;
+
+/// The absence of a wall or latch is as reusable as a hit. Never hold
+/// the index lock while entering another generator or a floor plan.
+fn remember<K: Copy + Eq + Hash, V: Copy>(
+    memo: &Memo<K, V>,
+    capacity: usize,
+    key: K,
+    lookup: impl FnOnce() -> V,
+) -> V {
+    let index = memo.get_or_init(|| Mutex::new(BoundedLru::new(capacity)));
+    if let Some(&answer) = index.lock().get(&key) {
+        return answer;
+    }
+    let answer = lookup();
+    index.lock().insert(key, answer);
+    answer
+}
+
 #[derive(Default)]
 pub(super) struct TerrainLookup {
     pub(super) routes: OnceLock<crate::transit::watch::RouteMap>,
     pages: OnceLock<Box<[Pages]>>,
+    edges: [Memo<Link, Option<FloorEdge>>; SHARDS],
+    latches: Memo<StoreyPosition, Option<Point>>,
 }
 
 impl TerrainLookup {
+    // Keep direction. A signed plan is selected at the origin, and a
+    // neighbouring parcel can supply a different floor at the same level.
+    pub(super) fn edge(
+        &self,
+        from: Point,
+        to: Point,
+        level: i8,
+        pinned: Option<Point>,
+        lookup: impl FnOnce() -> Option<FloorEdge>,
+    ) -> Option<FloorEdge> {
+        let key = (StoreyPosition { point: from, level }, to, pinned);
+        let shard = (from.x as usize ^ (from.y as usize).wrapping_mul(17)) % SHARDS;
+        remember(&self.edges[shard], EDGES / SHARDS, key, lookup)
+    }
+
+    /// Only the generated private side. Access, key holders and lock
+    /// state remain live and are checked after resolving this position.
+    pub(super) fn remote_latch(
+        &self,
+        at: StoreyPosition,
+        lookup: impl FnOnce() -> Option<Point>,
+    ) -> Option<Point> {
+        remember(&self.latches, LATCHES, at, lookup)
+    }
+
     #[inline]
     fn query<T>(&self, at: Point, pinned: Option<Point>, get: impl FnOnce(&Cell) -> T) -> T {
         let pages = self.pages.get_or_init(|| {
@@ -115,6 +168,38 @@ mod tests {
     use super::*;
     use crate::Feature;
     use worldgen::regional::RegionalWorld;
+
+    #[test]
+    fn static_partitions_keep_direction_storey_and_pinned_plan_separate() {
+        use worldgen::storeys::FloorEdgeKind;
+        let table = TerrainLookup::default();
+        let a = Point::new(-17, 49);
+        let b = Point::new(-16, 49);
+        let door = FloorEdge {
+            a,
+            b,
+            kind: FloorEdgeKind::Door { anchor: b },
+        };
+        assert_eq!(table.edge(a, b, 1, None, || Some(door)), Some(door));
+        for (start, end, level, pin) in [
+            (b, a, 1, None),
+            (a, b, 1, Some(b)),
+            (a, b, -1, None),
+            (a, b, 0, None),
+            (a, Point::new(-17, 48), 1, None),
+        ] {
+            assert_eq!(table.edge(start, end, level, pin, || None), None);
+            assert_eq!(table.edge(start, end, level, pin, || Some(door)), None);
+        }
+        assert_eq!(table.edge(a, b, 1, None, || None), Some(door));
+        let at = StoreyPosition { point: b, level: 1 };
+        assert_eq!(table.remote_latch(at, || Some(a)), Some(a));
+        assert_eq!(
+            table.remote_latch(StoreyPosition { level: 2, ..at }, || None),
+            None
+        );
+        assert_eq!(table.remote_latch(at, || None), Some(a));
+    }
 
     #[test]
     fn distant_reads_streaming_and_pinned_scenery_keep_their_own_surfaces() {

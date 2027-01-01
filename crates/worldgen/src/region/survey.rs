@@ -123,6 +123,15 @@ impl RegionAtlas {
         }
     }
 
+    /// Surface height including permanent pools and river channels. Street
+    /// and floor surveys need the full height, not the u8 display value.
+    pub(crate) fn elevation_at(&self, point: Point) -> Option<u16> {
+        Some(match self.column(point)? {
+            Column::Pool(height) => height,
+            Column::Ground(g) => g.elevation_m(),
+        })
+    }
+
     pub fn sample(&self, point: Point) -> Option<RegionSample> {
         Some(match self.column(point)? {
             Column::Pool(elevation_m) => RegionSample {
@@ -157,12 +166,11 @@ impl RegionAtlas {
     /// model or a crossing between noise cells needs the per-tile survey.
     pub(crate) fn rural_grade_bounds(&self, lo: Point, hi: Point) -> Option<[u16; 2]> {
         use crate::landscape::noise_bounds;
-        if self.is_pcg_v2()
+        if self.is_macro_v2()
             || lo.x > hi.x
             || lo.y > hi.y
             || !Self::contains(lo)
             || !Self::contains(hi)
-            || upland_band(lo.y) != upland_band(hi.y)
             || self.lakes.iter().any(|lake| lake.may_affect_grade(lo, hi))
             || bins_between(lo, hi, 0).any(|i| {
                 let bin = &self.bins[i];
@@ -171,6 +179,12 @@ impl RegionAtlas {
                     || !bin.inland_bodies.is_empty()
             })
         {
+            return None;
+        }
+        if self.is_pcg_v2() {
+            return smooth_grade(self.seed, lo, hi);
+        }
+        if upland_band(lo.y) != upland_band(hi.y) {
             return None;
         }
         let [a, b] = noise_bounds(self.seed, RELIEF, lo, hi, RELIEF_SCALE)?;
@@ -190,6 +204,25 @@ impl RegionAtlas {
     }
 }
 
+/// Maximum smooth grade in the v300 terrain, before the optional bluff.
+/// A quintic fade has derivative at most 1.875. The squared, folded
+/// ridge has slope at most four times the input. Together the four
+/// octaves and the latitude term move less than 9 cm per axial metre:
+/// 1.875 * (28/48000 + 4*62/9500 + 14/2200 + 4/320) + 102/600000.
+/// The same bound applies across lattice seams (the slopes vanish there).
+fn smooth_grade(seed: u64, lo: Point, hi: Point) -> Option<[u16; 2]> {
+    let mid = Point::new((lo.x + hi.x).div_euclid(2), (lo.y + hi.y).div_euclid(2));
+    let reach = hi.x - mid.x + hi.y - mid.y;
+    // A centre ridge at most 0.24 cannot reach the bluff threshold
+    // of 0.30 in 75 steps: 75 * 4 * 1.875 / 9500 < 0.06.
+    if reach > 75 {
+        return None;
+    }
+    let (cm, cliff) = raw_dem_cm_cliff_hint(seed, mid);
+    let pad = 9 * reach + 1; // include the rounding at both ends
+    (!cliff).then_some([(cm - pad).max(0) as u16 / 100, (cm + pad) as u16 / 100])
+}
+
 impl Ground<'_> {
     #[inline]
     pub(crate) fn settlement(&self) -> Option<Settlement> {
@@ -206,6 +239,21 @@ impl Ground<'_> {
                 in_corridor(self.point, from, to, class.half_width_metres()).then_some(class)
             })
             .max()
+    }
+
+    /// Road transects need the height of the surveyed land even when
+    /// the stitched lane is far from its original sketch. Neither cover
+    /// nor slope changes its elevation.
+    pub(crate) fn elevation_m(&self) -> u16 {
+        if self.atlas.is_pcg_v2() {
+            (self.atlas.base_height_cm_with_cliff_hint(self.point).0 / 100).max(0) as u16
+        } else {
+            self.historical_cover(None).elevation_m
+        }
+    }
+
+    pub(crate) fn dry_rural_sample(&self) -> Option<RegionSample> {
+        (self.settlement().is_none() && self.is_dry()).then(|| self.resolve(self.road(), None))
     }
 
     #[inline]
@@ -327,7 +375,10 @@ impl Ground<'_> {
     }
 
     fn finish(&self, road: Option<RoadClass>) -> RegionSample {
-        let settlement = self.settlement();
+        self.resolve(road, self.settlement())
+    }
+
+    fn resolve(&self, road: Option<RoadClass>, settlement: Option<Settlement>) -> RegionSample {
         let cover = self.cover(settlement);
         let open = self.water == Water::Dry && settlement.is_none();
         let terrain = if road.is_some() {
@@ -396,6 +447,11 @@ mod tests {
                 let s = atlas.sample(p);
                 assert_eq!(loaded.sample(p), s, "restored surface {seed} {p:?}");
                 assert_eq!(
+                    atlas.elevation_at(p),
+                    s.map(|v| v.elevation_m),
+                    "grade {seed} {p:?}"
+                );
+                assert_eq!(
                     loaded.base_height_cm(p),
                     atlas.base_height_cm(p),
                     "restored height {seed} {p:?}"
@@ -419,6 +475,8 @@ mod tests {
                     let full = land.unwrap();
                     assert_eq!(ground.settlement(), full.settlement);
                     assert_eq!(ground.road(), full.road);
+                    assert_eq!(ground.elevation_m(), full.elevation_m);
+                    assert_eq!(ground.dry_rural_sample(), rural.filter(|_| dry));
                 }
                 assert_eq!(
                     point.and_then(|g| g.dry_off_road_sample()),
@@ -519,7 +577,7 @@ mod tests {
                     }
                 }
             }
-            if !atlas.is_pcg_v2() {
+            if !atlas.is_macro_v2() {
                 assert!(bounded > 0);
             }
             assert!(

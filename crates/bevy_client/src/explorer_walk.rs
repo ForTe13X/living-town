@@ -91,6 +91,8 @@ pub(super) struct WalkCycle {
     tread: Option<TreadPose>,
     arrival: Option<StairEntry>,
     tracks: footing::Tracks,
+    turn_load: f32,
+    pivot_heel: Option<bool>,
     pub(super) landing: Option<bool>,
     phase: f32,
     blend: f32,
@@ -159,22 +161,16 @@ impl WalkCycle {
         }
     }
 
+    fn swing(&self, speed_mps: f32) -> footing::SwingCycle {
+        self.tracks
+            .swing(self.phase, self.blend(), self.sprint_01, speed_mps)
+    }
     pub(super) fn shoulders(&self, speed_mps: f32) -> footing::Shoulders {
-        footing::Shoulders::at(
-            self.phase,
-            footing::swing_weight(self.blend(), speed_mps),
-            self.sprint_01,
-        )
+        self.swing(speed_mps).shoulders()
     }
 
     pub fn free_arm(&self, right: bool, speed_mps: f32) -> Swing {
-        footing::free_arm(
-            self.phase,
-            footing::swing_weight(self.blend(), speed_mps),
-            self.sprint_01,
-            right,
-            self.hip_half_width,
-        )
+        self.swing(speed_mps).free_arm(right, self.hip_half_width)
     }
 
     pub(super) fn set_gait_and_terrain(
@@ -219,10 +215,34 @@ impl WalkCycle {
     }
 
     pub(super) fn place(&mut self, yaw: f32, dt: f32, fitted: bool) {
+        self.pivot_heel = None;
         if fitted {
             self.tracks.reset();
         } else {
             self.tracks.place(self.stride(), yaw, 1., dt);
+        }
+    }
+
+    /// Once per planted support, return the side and whether the heel
+    /// carries the weight. Repeating a pose must not retrigger the brush.
+    pub(super) fn pivot(
+        &mut self,
+        yaw: f32,
+        arc: f32,
+        progress: f32,
+        dt: f32,
+    ) -> Option<(bool, bool)> {
+        self.heading = yaw;
+        self.blend = 0.;
+        self.tracks.pivot(self.stride(), yaw, arc, progress, dt);
+        // A short crouch keeps the knees soft as the hips turn above
+        // the planted foot. Unload into the first travelling stride.
+        self.turn_load = (progress * 1.9).min(1.);
+        let heel = progress > 0.5;
+        let previous = self.pivot_heel.replace(heel);
+        match (previous, heel) {
+            (None, false) | (Some(false), true) => Some(((arc > 0.) ^ heel, heel)),
+            _ => None,
         }
     }
 
@@ -284,19 +304,20 @@ impl WalkCycle {
         self.tracks.soles(self.stride()).map(|p| p.xz())
     }
 
-    pub(super) fn heel_strike(&self, right: bool) -> Vec3 {
+    pub(super) fn contact(&self, right: bool, heel: bool) -> Vec3 {
         let i = usize::from(right);
-        let sole = self.targets()[i];
-        let heel = footing::Rocker::heel(Vec3::ZERO, self.foot_ground_pitch[i]);
-        sole + Quat::from_rotation_y(self.shoe_yaw()[i]) * heel
+        let pin = footing::Rocker::contact(heel, self.foot_ground_pitch[i]);
+        self.targets()[i] + Quat::from_rotation_y(self.shoe_yaw()[i]) * pin
     }
 
     pub(super) fn settle(&mut self) {
         self.tread = None;
+        self.pivot_heel = None;
         self.arrival = None;
         self.tracks.reset();
         self.landing = None;
         self.phase = 0.;
+        self.turn_load = 0.;
         self.blend = 0.;
         self.foot_ground_pitch = [0.; 2];
         self.grade = footing::Grade::default();
@@ -320,6 +341,7 @@ impl WalkCycle {
     /// Observe the root once in the rebased frame. Both rigs and the
     /// inertial torso response use this distance. A warp is not a step.
     pub(super) fn advance(&mut self, origin: Point, at: Vec3, dt: f32) -> Option<f32> {
+        self.turn_load = (self.turn_load - dt / 0.17).max(0.);
         self.grade
             .follow(self.foot_ground_pitch, dt, self.climbing_stairs);
         self.landing = None;
@@ -356,7 +378,10 @@ impl WalkCycle {
         self.heading = heading;
         // Bound catch-up after a hitch without a speed threshold that
         // changes cadence abruptly. The steady 4 m/s run remains locked.
-        let phase_step = (distance / stride).min(1.70 * safe_dt / self.grade.stride_factor());
+        let nominal = (distance / stride).min(1.70 * safe_dt / self.grade.stride_factor());
+        let phase_step = self
+            .tracks
+            .step_phase(self.stride(), heading, nominal, safe_dt);
         self.travel(phase_step);
         // Let the knee load over the first fraction of a step, including
         // when running straight from rest.
@@ -425,10 +450,12 @@ impl WalkCycle {
 
         let mut pelvis =
             footing::Pelvis::at(self.phase, self.sprint_01, self.blend(), contrapposto, 0.);
+        pelvis.vault -= 0.046 * self.turn_load.powi(2) * (3. - 2. * self.turn_load);
         let rocker = if let Some(step) = self.tread {
             pelvis.vault += (step.support * self.blend() - pelvis.vault) * step.ease_in(0.72);
             footing::Rocker::on_steps(step.yaw, step.roll)
         } else {
+            self.tracks.balance(&mut pelvis);
             self.rocker()
         };
         let world_ankle_rocker = rocker.angles();
@@ -453,13 +480,28 @@ impl super::PlayerCc0Pose {
         sprint_01: f32,
         hip_half_width: f32,
     ) -> Self {
-        let cycle = WalkCycle {
+        Self::turn_sample(phase, blend, sprint_01, hip_half_width, 0.)
+    }
+    // Isolate twisting clearance at any point of the stride. Swing a
+    // constant one-radian arc over the sole marks without advancing phase.
+    pub(crate) fn turn_sample(
+        phase: f32,
+        blend: f32,
+        sprint_01: f32,
+        hip_half_width: f32,
+        angle: f32,
+    ) -> Self {
+        let mut cycle = WalkCycle {
             phase,
             blend,
             sprint_01,
             hip_half_width,
             ..default()
         };
+        if angle != 0. {
+            cycle.place(0., 0.125, false);
+            cycle.place(angle, 0.125, false);
+        }
         let p = cycle.pose_cc0(0.);
         let arms = [false, true].map(|right| cycle.free_arm(right, 1.68));
         let shoulders = cycle.shoulders(1.68);
@@ -490,6 +532,58 @@ impl super::PlayerCc0Pose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pivot_passes_weight_from_a_fixed_ball_to_a_fixed_heel() {
+        use std::f32::consts::PI;
+        for arc in [PI, -PI, 0.75 * PI, -0.75 * PI] {
+            for hz in [15, 30, 60, 120] {
+                let mut walk = WalkCycle::default();
+                let dt = 1. / hz as f32;
+                let mut pins = [None::<Vec3>; 2];
+                let mut loads = Vec::new();
+                let outside = usize::from(arc > 0.);
+                let count = (arc.abs() / (7.1 * dt)).ceil() as usize;
+                for i in 0..=count {
+                    let t = i as f32 / count as f32;
+                    let yaw = (arc * t + 1.7 + PI).rem_euclid(2. * PI) - PI;
+                    walk.advance(Point::new(0, 0), Vec3::ZERO, dt);
+                    if let Some(load) = walk.pivot(yaw, arc, t, dt) {
+                        loads.push(load);
+                    }
+                    let twist = -walk.shoulders(0.).yaw * arc.signum();
+                    assert!((0. ..=0.31).contains(&twist));
+                    if t >= 0.5 {
+                        assert!(twist > 0.18, "arc={arc} hz={hz} twist={twist}");
+                    }
+                    assert_eq!(walk.pivot(yaw, arc, t, 0.), None);
+                    assert_eq!(-walk.shoulders(0.).yaw * arc.signum(), twist);
+                    let feet = walk.targets();
+                    assert!(feet[0].x - feet[1].x >= 0.13);
+                    let (leg, pin) = if t <= 0.5 {
+                        (outside, 0.143)
+                    } else {
+                        (1 - outside, -0.054)
+                    };
+                    let at = Quat::from_rotation_y(yaw) * (feet[leg] + Vec3::Z * pin);
+                    assert!(at.y.abs() < 0.001);
+                    let source = Quat::from_rotation_y(yaw) * walk.contact(leg == 1, t > 0.5);
+                    assert!(source.distance(at) < 0.001);
+                    assert!(at.distance(*pins[leg].get_or_insert(at)) < 0.001);
+                    assert!(walk.pose_cc0(0.).pelvis_dy.is_finite());
+                    assert_eq!(walk.landing, None);
+                }
+                assert_eq!(loads, [(outside == 1, false), (outside == 0, true)]);
+                assert!(pins.iter().all(Option::is_some));
+                // The chest catches up at rest without an opposite swing.
+                let yaw = walk.heading();
+                for _ in 0..=(hz / 5) {
+                    walk.place(yaw, dt, false);
+                }
+                assert!(walk.shoulders(0.).yaw.abs() < 0.002);
+            }
+        }
+    }
 
     #[test]
     fn walk_layer_keeps_a_support_boot_flat_and_in_place() {
@@ -573,6 +667,137 @@ mod tests {
                 assert_eq!(walk.footprints(), [Vec2::X * 0.103, Vec2::NEG_X * 0.103]);
             }
         }
+    }
+
+    // During heel rise the ankle moves while the same toe still carries weight.
+    fn sole_marks(walk: &WalkCycle, at: Vec3, yaw: f32) -> [[Vec3; 2]; 2] {
+        let angles = walk.rocker().angles();
+        let turn = Quat::from_rotation_y(yaw);
+        [false, true].map(|right| {
+            let angle = angles[usize::from(right)];
+            let pin = walk.contact(right, angle >= 0.);
+            let roll = Quat::from_rotation_x(-angle);
+            [false, true].map(|heel| {
+                let mark = pin + roll * (walk.contact(right, heel) - pin);
+                at + turn * mark
+            })
+        })
+    }
+
+    #[test]
+    fn stopping_on_the_inside_shoe_leaves_room_for_the_other_boot() {
+        let start = Point::new(-21, -10);
+        let via = Point::new(-21, -9);
+        let mut inside = [false; 2];
+        let mut braced = [false; 2];
+        for hz in [15, 30, 60, 144] {
+            let dt = 1. / hz as f32;
+            let seconds = 0.7;
+            let first = crate::foot_travel::Passage::begin(
+                None,
+                start,
+                via,
+                IVec2::ZERO,
+                seconds,
+                seconds,
+                0.,
+            )
+            .unwrap();
+            // One room tile starts the turn with a free foot. A longer
+            // approach brings heel strike into the bend, with the other
+            // foot still crossing the midline.
+            for (sign, approach) in [-1, 1]
+                .into_iter()
+                .flat_map(|sign| [0, 3, 8, 10].map(|n| (sign, n)))
+            {
+                let end = Point::new(via.x + sign, via.y);
+                let step = IVec2::new(sign, 0).as_vec2();
+                let mut corner = crate::foot_travel::Passage::begin(
+                    Some(first),
+                    via,
+                    end,
+                    IVec2::ZERO,
+                    seconds,
+                    seconds,
+                    f64::from(seconds),
+                )
+                .unwrap();
+                assert_eq!(corner.join_turn(Some(first), via), None);
+                let mut walk = WalkCycle::default();
+                let mut yaw = 0.;
+                let mut previous = None;
+                let run_up = (approach as f32 * seconds * hz as f32).round() as i32;
+                let limit = if approach == 0 { 0.25 } else { 0.80 };
+                for tick in -run_up..=hz {
+                    let t = f64::from(dt) * f64::from(tick);
+                    let pos = if tick < 0 {
+                        Vec2::Y * (t as f32 / seconds - 1.)
+                    } else if t < f64::from(seconds) {
+                        first.offset(via, t).unwrap()
+                    } else {
+                        step + corner.offset(end, t).unwrap()
+                    };
+                    let at = Vec3::new(pos.x, 0., pos.y);
+                    walk.advance(via, at, dt);
+                    yaw += footing::turn_step(walk.heading() - yaw, dt, 8., 18.5);
+                    walk.place(yaw, dt, false);
+                    let marks = sole_marks(&walk, at, yaw);
+                    let prior = previous.replace(marks);
+                    if t < f64::from(seconds) {
+                        continue;
+                    }
+                    let slip = marks
+                        .into_iter()
+                        .flatten()
+                        .zip(prior.unwrap().into_iter().flatten())
+                        .filter(|(a, b)| a.y.max(b.y) < 0.025)
+                        .map(|(a, b)| a.xz().distance(b.xz()) / dt)
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        slip < limit,
+                        "lost contact after {approach} extra tiles at {hz} Hz, tick {tick}: {slip} m/s"
+                    );
+                    // A midline crossing shifts the belt toward both boots.
+                    // Neither leg should have to support a fully extended hip.
+                    let neutral = footing::Pelvis::at(walk.phase, 0., walk.blend(), 0., 0.);
+                    let pose = walk.pose_cc0(0.);
+                    let offset = pose.pelvis_sway_x - neutral.sway;
+                    assert!(offset.abs() <= 0.052);
+                    let hips = Vec3::new(pose.pelvis_sway_x, pose.pelvis_dy, 0.);
+                    let knees = [1., -1.].map(|side| {
+                        let leg = pose.legs[usize::from(side < 0.)];
+                        footing::knee(hips, pose.pelvis_rotation(), leg[0], leg[4], side)
+                    });
+                    assert!(knees[0].distance(knees[1]) > 0.13);
+                    if offset.abs() > 0.009 {
+                        braced[usize::from(offset < 0.)] = true;
+                    }
+                    let mut stop = WalkCycle {
+                        phase: walk.phase,
+                        blend: walk.blend,
+                        tracks: walk.tracks,
+                        ..default()
+                    };
+                    let mut previous = stop.targets();
+                    inside[0] |= previous[0].x < 0.;
+                    inside[1] |= previous[1].x > 0.;
+                    for _ in 0..=hz / 2 {
+                        stop.advance(via, at, dt);
+                        stop.place(yaw, dt, false);
+                        let feet = stop.targets();
+                        assert!(feet[0].x - feet[1].x > 0.13 && feet[0].y.min(feet[1].y) < 0.0001);
+                        for (foot, old) in feet.into_iter().zip(previous) {
+                            assert!(foot.distance(old) < dt * 4.9);
+                        }
+                        previous = feet;
+                    }
+                    assert_eq!(stop.footprints(), [Vec2::X * 0.103, Vec2::NEG_X * 0.103]);
+                    assert_eq!(stop.pose_cc0(0.).pelvis_sway_x, 0.);
+                }
+            }
+        }
+        assert_eq!(braced, [true; 2]);
+        assert!(inside.into_iter().all(|turned| turned));
     }
 
     #[test]
@@ -841,7 +1066,7 @@ mod tests {
                     let pivot =
                         palette[rig.id(foot)].transform_point3(Vec3::new(side * 0.131_848, 0., at));
                     if t == 0. && !idle {
-                        let source = walk.heel_strike(leg == 1);
+                        let source = walk.contact(leg == 1, true);
                         assert!(
                             source.distance(pivot) < 0.001,
                             "{foot} sound at {source}, heel at {pivot}"

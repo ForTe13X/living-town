@@ -156,9 +156,11 @@ pub(in crate::character_cast) fn trim(
             v.push(normal.to_array());
         }
     }
-    if let Some(Attribute::Float32x2(uv)) = mesh.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
-        for &Split { a, b, t } in &cuts {
-            uv.push(Vec2::from(uv[a]).lerp(uv[b].into(), t).to_array());
+    for layer in [Mesh::ATTRIBUTE_UV_0, Mesh::ATTRIBUTE_UV_1] {
+        if let Some(Attribute::Float32x2(uv)) = mesh.attribute_mut(layer) {
+            for &Split { a, b, t } in &cuts {
+                uv.push(Vec2::from(uv[a]).lerp(uv[b].into(), t).to_array());
+            }
         }
     }
     // The source colours are still cloth parameters at this point.

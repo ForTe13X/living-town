@@ -11,7 +11,11 @@ fn check_unit(
         "pantry collision at {:?}",
         lot.home
     );
-    assert_eq!(lot.home, lot.slots[0]);
+    assert!(lot.lease.contains(lot.home));
+    assert_eq!(
+        lot.slots[0] != lot.home,
+        lot.lease.entry().floor_pots.contains(&lot.home.point)
+    );
     assert_eq!(lot.slots.len(), HOUSEHOLD_CAPACITY);
     assert_eq!(
         (0..HOUSEHOLD_CAPACITY)
@@ -39,11 +43,12 @@ fn check_unit(
 
 #[test]
 fn active_block_survey_uses_distinct_flats_and_never_houses_neighbors_in_one_unit() {
+    use worldgen::furnishing::houseplants::{PlantMount, houseplants};
     for (seed, version) in [
         (42, worldgen::regional::REGION_GENERATOR_VERSION),
         (573114, 300),
     ] {
-        let world = Sandbox::new_region_version(seed, version).expect("grid town");
+        let mut world = Sandbox::new_region_version(seed, version).expect("grid town");
         let WorldSource::Region(r) = world.worldgen() else {
             unreachable!()
         };
@@ -53,13 +58,34 @@ fn active_block_survey_uses_distinct_flats_and_never_houses_neighbors_in_one_uni
         let mut tall = 0;
         let mut neighbors = 0;
         let mut doors = FxHashSet::default();
+        let mut conflict = None;
         r.visit_neighborhood_buildings(world.player(), None, |district, plan| {
             assert!(doors.insert(plan.id));
             let previous = stock.units.len();
             stock.survey_grid(&world, district, plan);
+            let mut planted = rustc_hash::FxHashMap::default();
+            if stock.units.len() > previous {
+                let storeys = plan_building(plan);
+                for floor in &storeys.floors {
+                    for pot in houseplants(seed, version, plan, floor) {
+                        if pot.mount == PlantMount::Floor {
+                            planted.insert(
+                                StoreyPosition {
+                                    point: pot.anchor,
+                                    level: floor.level,
+                                },
+                                pot.approach,
+                            );
+                        }
+                    }
+                }
+            }
             let mut floors = FxHashSet::default();
             for unit in &stock.units[previous..] {
                 check_unit(unit, &mut pantries, &mut beds);
+                if let Some(&approach) = planted.get(&unit.home) {
+                    conflict.get_or_insert_with(|| (unit.clone(), approach));
+                }
                 tall += usize::from(unit.home.level >= 3);
                 neighbors += usize::from(!floors.insert(unit.home.level));
                 if !plan.dwellings.is_empty() {
@@ -82,6 +108,10 @@ fn active_block_survey_uses_distinct_flats_and_never_houses_neighbors_in_one_uni
                     .copied()
                     .chain((0..unit.lease.capacity()).filter_map(|i| unit.lease.rest_for(i)))
                 {
+                    assert!(!planted.contains_key(&at), "stopping on a pot at {at:?}");
+                    if let Some(foot) = unit.lease.extension(at) {
+                        assert!(!planted.contains_key(&foot));
+                    }
                     if at.level == 0 {
                         assert!(world.is_walkable(at.point));
                         assert_eq!(world.effective_building_id_at(at.point), Some(plan.id));
@@ -99,7 +129,37 @@ fn active_block_survey_uses_distinct_flats_and_never_houses_neighbors_in_one_uni
             stock.units.len()
         );
         assert!(stock.units.len() >= 400 && tall > 0 && neighbors > 0);
+        let (unit, approach) = conflict.expect("a floor pot at an existing address");
+        check_floor_edit(&mut world, &unit, approach);
     }
+}
+
+// Exercise both caches. The first standing place in a vacant flat becomes usable
+// when the pot is picked up and moves out of the way again on return.
+fn check_floor_edit(world: &mut Sandbox, unit: &DwellingLot, approach: Point) {
+    let home = unit.home;
+    let building = unit.building;
+    let slots = |world: &mut Sandbox| {
+        let lease = world.home_lease(building, home);
+        let lot = world
+            .units_at(building)
+            .iter()
+            .find(|u| u.home == home)
+            .unwrap();
+        assert_eq!(lease.entry().floor_pots, lot.lease.entry().floor_pots);
+        lot.slots.clone()
+    };
+    assert_eq!(slots(world), unit.slots);
+    assert!(world.teleport_to_storey(StoreyPosition {
+        point: approach,
+        ..home
+    }));
+    assert!(world.lift_plant(home));
+    let clear = slots(world);
+    assert_eq!(clear[0], home);
+    assert_eq!(clear[1..], unit.slots[1..]);
+    assert!(world.place_plant(home));
+    assert_eq!(slots(world), unit.slots);
 }
 
 #[test]

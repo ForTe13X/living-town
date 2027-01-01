@@ -132,29 +132,41 @@ impl SpatialHash2m {
         let mut first_level = 0_i8;
         let mut same_level = true;
         let mut any = false;
-        for k in kinematics {
-            if (k.flags & FLAG_ALIVE) == 0 {
-                continue;
+        // Once the occupied rectangle outgrows this grid, inspecting
+        // more bounds cannot make it dense. The hash pass still
+        // indexes every live slot, including the rest of the slice.
+        let (mut sx, mut sy) = (0, 0);
+        let fits = |w: i64, h: i64| w <= 256 && h <= 256 && w * h <= self.heads.len() as i64;
+        for group in kinematics.chunks(64) {
+            for k in group {
+                if (k.flags & FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let cx = k.pos_x >> 1;
+                let cy = k.pos_y >> 1;
+                min_cx = min_cx.min(cx);
+                max_cx = max_cx.max(cx);
+                min_cy = min_cy.min(cy);
+                max_cy = max_cy.max(cy);
+                if !any {
+                    first_level = k.level;
+                    any = true;
+                } else if k.level != first_level {
+                    same_level = false;
+                }
             }
-            let cx = k.pos_x >> 1;
-            let cy = k.pos_y >> 1;
-            min_cx = min_cx.min(cx);
-            max_cx = max_cx.max(cx);
-            min_cy = min_cy.min(cy);
-            max_cy = max_cy.max(cy);
-            if !any {
-                first_level = k.level;
-                any = true;
-            } else if k.level != first_level {
-                same_level = false;
+            if any {
+                sx = i64::from(max_cx) - i64::from(min_cx) + 1;
+                sy = i64::from(max_cy) - i64::from(min_cy) + 1;
+                if !same_level || !fits(sx, sy) {
+                    break;
+                }
             }
         }
         if !any {
             return;
         }
-        let sx = i64::from(max_cx) - i64::from(min_cx) + 1;
-        let sy = i64::from(max_cy) - i64::from(min_cy) + 1;
-        if same_level && sx <= 256 && sy <= 256 && (sx * sy) as usize <= self.heads.len() {
+        if same_level && fits(sx, sy) {
             let stride = sx as usize;
             let cells = (sx * sy) as usize;
             self.dense_mode = true;

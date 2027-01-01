@@ -5,6 +5,8 @@ The drawings and the layout declarations can be tested with plain Python.
 """
 
 from dataclasses import dataclass, field
+from functools import lru_cache
+from itertools import chain
 from math import cos, sin, sqrt, tau
 
 # Preview swatches are also the fallback colours for the game. Dye lots
@@ -61,6 +63,41 @@ def unit(a):
     return tuple(v / length for v in a)
 
 
+@lru_cache(maxsize=64)
+def _sweep_faces(n, count, wrap):
+    """Every sweep with the same section count has the same winding."""
+    faces = [] if wrap else [tuple(range(n))]
+    for row in range(1, count):
+        k = row * n
+        for i in range(n):
+            j = (i + 1) % n
+            faces.append((k + i - n, k + i, k + j, k + j - n))
+    if wrap:
+        # A hollow sleeve returns along the bore. A cap would seal the shaft.
+        k = (count - 1) * n
+        for i in range(n):
+            j = (i + 1) % n
+            faces.append((k + i, i, j, k + j))
+    else:
+        faces.append(tuple(range(count * n - 1, (count - 1) * n - 1, -1)))
+    return tuple(faces)
+
+
+@lru_cache(maxsize=128)
+def _radials(axis, sides):
+    """The direction of a lathe cut is shared by every profile ring."""
+    start = (1, 0, 0) if abs(axis[0]) < 0.9 else (0, 0, 1)
+    u = unit(cross(axis, start))
+    v = cross(u, axis)
+    result = []
+    for i in range(sides):
+        a = tau * i / sides
+        c, s = cos(a), sin(a)
+        result.append(tuple(c * x + s * y for x, y in zip(u, v)))
+    return tuple(result)
+
+
+
 @dataclass
 class Part:
     label: str
@@ -85,6 +122,9 @@ class Drawing:
 
     drive: tuple | None = None
     slide: tuple | None = None
+    # First movable part, backrest probe (half spacing, height) and pull in mm.
+    # Zero as the first index denotes a chair beside a separate table.
+    chair: tuple[int, int, int, int] | None = None
     # Index of the first optional part fastened to the wall behind the unit.
     wall: int | None = None
     # Two marks on the elevation in panel order. The cook intersects the
@@ -157,25 +197,10 @@ class Drawing:
     def loft(self, label, finish, rings, edge=0, *, wrap=False):
         """Closed section sweep. Wind the lower cap outward for Bevy."""
         n = len(rings[0])
-        points = []
-        faces = [] if wrap else [tuple(range(n))]
-        for ring in rings:
-            assert len(ring) == n and n >= 3
-            k = len(points)
-            if k:
-                for i in range(n):
-                    j = (i + 1) % n
-                    faces.append((k + i - n, k + i, k + j, k + j - n))
-            points.extend(ring)
-        if wrap:
-            # A hollow sleeve returns along the bore to the first ring.
-            # Flat caps would seal the shaft with two internal disks.
-            k = len(points) - n
-            for i in range(n):
-                j = (i + 1) % n
-                faces.append((k + i, i, j, k + j))
-        else:
-            faces.append(tuple(range(len(points) - 1, len(points) - n - 1, -1)))
+        assert n >= 3 and all(len(ring) == n for ring in rings)
+        points = list(chain.from_iterable(rings))
+        # Only immutable indices are shared. The artist owns both lists.
+        faces = list(_sweep_faces(n, len(rings), wrap))
         assert finish in FINISHES, finish
         self.parts.append(Part(label, finish, points, faces, edge))
 
@@ -185,11 +210,14 @@ class Drawing:
         w, h, d = (s / 2 for s in size)
         assert 0 <= edge < min(w, h, d)
         ax, ay, az = (v * tau / 360 for v in (pitch, yaw, roll))
+        cx, sx = cos(ax), sin(ax)
+        cy, sy = cos(ay), sin(ay)
+        cz, sz = cos(az), sin(az)
 
         def transform(u, v, t):
-            v, t = cos(ax) * v - sin(ax) * t, sin(ax) * v + cos(ax) * t
-            u, t = cos(ay) * u + sin(ay) * t, -sin(ay) * u + cos(ay) * t
-            u, v = cos(az) * u - sin(az) * v, sin(az) * u + cos(az) * v
+            v, t = cx * v - sx * t, sx * v + cx * t
+            u, t = cy * u + sy * t, -sy * u + cy * t
+            u, v = cz * u - sz * v, sz * u + cz * v
             return (x + u, y + v, z + t)
 
         self.loft(
@@ -207,23 +235,14 @@ class Drawing:
     ):
         """Lathe a length/radius profile about any axis."""
         axis = unit(axis)
-        start = (1, 0, 0) if abs(axis[0]) < 0.9 else (0, 0, 1)
-        u = unit(cross(axis, start))
-        v = cross(u, axis)
+        directions = _radials(axis, sides)
         rings = []
         for length, radius in profile:
-            ring = []
-            for i in range(sides):
-                a = tau * i / sides
-                ring.append(
-                    tuple(
-                        base[j]
-                        + axis[j] * length
-                        + radius * (cos(a) * u[j] + sin(a) * v[j])
-                        for j in range(3)
-                    )
-                )
-            rings.append(ring)
+            x, y, z = (b + a * length for a, b in zip(axis, base))
+            rings.append([
+                (x + radius * dx, y + radius * dy, z + radius * dz)
+                for dx, dy, dz in directions
+            ])
         self.loft(label, finish, rings, wrap=wrap)
 
     def tube(self, label, finish, start, end, radius, sides=8):

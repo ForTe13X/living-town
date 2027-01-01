@@ -10,6 +10,13 @@ pub(in crate::assembly_view) enum Site {
     Grid(Point),
 }
 
+/// The two backrest grips, in the same room frame as the cushion.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Backrest {
+    pub grips: [Vec3; 2],
+    pub pull: f32,
+}
+
 /// Body contact relative to the standing tile and finished floor. Use the
 /// same local transform as the fitting to avoid precision loss on rebase.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +24,7 @@ pub(crate) struct BodyContact {
     pub offset: Vec3,
     pub yaw: f32,
     pub sleep: bool,
+    pub backrest: Option<Backrest>,
     /// The food pad may be on a separate support in the next cell.
     pub food: Option<Vec3>,
     /// Centre of the picture relative to the standing tile, if assigned.
@@ -26,6 +34,10 @@ pub(crate) struct BodyContact {
 }
 
 impl BodyContact {
+    /// Fraction of the transfer spent getting both shoes into place.
+    /// Dining hands can reach for the table after the final step.
+    pub(crate) const SEAT_LANDING: f32 = 0.67;
+
     pub fn horizontal(self) -> Vec3 {
         self.offset.with_y(0.)
     }
@@ -69,6 +81,13 @@ impl Fitted {
             yaw: forward.x.atan2(forward.z),
             sleep: purpose == models::Purpose::Sleep,
             food: self.food_point(),
+            backrest: self.model.chair.map(|c| Backrest {
+                grips: c.grips.map(|g| {
+                    self.frame
+                        .point(self.scale * Vec3::from_array(g.map(f32::from)) * MM)
+                }),
+                pull: f32::from(c.pull) * MM,
+            }),
             picture: None,
             address,
             level,

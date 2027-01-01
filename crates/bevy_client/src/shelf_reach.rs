@@ -1,4 +1,5 @@
 use super::{Joint, Quat, Transform, Vec3};
+use crate::assembly_view::{Article, ShelfTarget};
 use crate::footfall_audio::Cue;
 use sandbox_world::{
     Sandbox,
@@ -15,6 +16,8 @@ pub(crate) struct ShelfContact {
     pub grip: Vec3,
     pub arm: usize,
     pub phase: f32,
+    /// Index-to-thumb vector in room axes, and whether the unit is in hand.
+    pub pinch: Option<(Vec3, bool)>,
 }
 
 impl ShelfContact {
@@ -29,6 +32,9 @@ impl ShelfContact {
     pub(crate) fn pressing(self) -> bool {
         Self::HOLD.contains(&self.phase)
     }
+    fn holding(self, taking: bool) -> bool {
+        (self.phase >= ShelfReach::CONTACT) == taking
+    }
 
     pub(super) fn at(grip: Vec3, toward: Vec3, phase: f32) -> Self {
         let across = grip.x * toward.z - grip.z * toward.x;
@@ -36,6 +42,7 @@ impl ShelfContact {
             grip,
             arm: usize::from(across <= 0.),
             phase,
+            pinch: None,
         }
     }
 }
@@ -54,6 +61,7 @@ pub(crate) struct ShelfReach {
 
 enum Motion {
     Display {
+        article: Option<Article>,
         pending: Option<Cue>,
         purchase: Option<ItemKind>,
     },
@@ -91,16 +99,18 @@ impl ShelfReach {
 
     pub(crate) fn display(
         world: &Sandbox,
-        grip: Vec3,
+        grip: impl Into<ShelfTarget>,
         before: &StockContainer,
         cue: Cue,
         purchase: Option<ItemKind>,
     ) -> Self {
+        let grip = grip.into();
         Self::new(
             world,
-            grip,
+            grip.point,
             before,
             Motion::Display {
+                article: grip.article,
                 pending: Some(cue),
                 purchase,
             },
@@ -206,23 +216,14 @@ impl ShelfReach {
     /// Sound once when the displayed stock changes hands. A fast clock
     /// can step over the entire hold. Losing the target cancels the cue.
     pub(crate) fn take_touch(&mut self, world: &Sandbox) -> Option<(Cue, Vec3)> {
-        let Motion::Display {
-            pending: Some(cue),
-            purchase,
-        } = self.motion
-        else {
+        let progress = self.display_phase(world);
+        let Motion::Display { pending, .. } = &mut self.motion else {
             return None;
         };
-        let progress = self
-            .progress(world)
-            .filter(|_| self.revision == world.stock_revision());
         if progress.is_some_and(|t| t < Self::CONTACT) {
             return None;
         }
-        self.motion = Motion::Display {
-            pending: None,
-            purchase,
-        };
+        let cue = pending.take()?;
         progress.map(|_| (cue, self.grip))
     }
 
@@ -263,11 +264,45 @@ impl ShelfReach {
             .filter(|t| (0.0..1.0).contains(t))?;
         let q = self.before.at.point;
         let p = self.stand.point;
-        Some(ShelfContact::at(
+        let mut hand = ShelfContact::at(
             self.grip,
             Vec3::new((q.x - p.x) as f32, 0., (q.y - p.y) as f32),
             phase,
-        ))
+        );
+        if let Motion::Display {
+            article: Some(unit),
+            ..
+        } = self.motion
+        {
+            hand.pinch = unit
+                .opposition()
+                .map(|gap| (gap, hand.holding(unit.taking)));
+        }
+        Some(hand)
+    }
+
+    /// A successful take moves from the prior shelf to the fingers. A return
+    /// runs the same handoff in reverse. Use exactly the display's edit time.
+    pub(crate) fn carried(&self, world: &Sandbox) -> Option<(Article, usize, f32)> {
+        let Motion::Display {
+            article: Some(article),
+            ..
+        } = self.motion
+        else {
+            return None;
+        };
+        let hand = self.contact(world)?;
+        hand.holding(article.taking)
+            .then_some((article, hand.arm, hand.engagement()))
+    }
+
+    /// Once interrupted, coming back to this stand cannot restart the old motion.
+    pub(crate) fn released(&self, world: &Sandbox) -> bool {
+        match self.motion {
+            Motion::Display { .. } => self.framed_grip(world).is_none(),
+            Motion::Mounted { .. } => self.fraction(world).is_none(),
+            Motion::Loaf { .. } => false,
+        }
     }
 
     pub(super) fn pose(&self, world: &Sandbox) -> Option<Pose> {

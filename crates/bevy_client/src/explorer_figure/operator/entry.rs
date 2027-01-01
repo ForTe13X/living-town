@@ -6,7 +6,7 @@ use bevy::prelude::*;
 /// Accelerate and brake over the first and last part of the turn.
 /// The constant angular speed in between leaves time for short foot
 /// transfers, including when turning through a half circle in place.
-fn pivot(progress: f32) -> f32 {
+pub(super) fn pivot(progress: f32) -> f32 {
     const RAMP: f32 = 0.12;
     let u = progress.clamp(0., 1.);
     let t = u.min(1. - u);
@@ -74,13 +74,87 @@ pub(super) fn step_to(pose: &mut PlayerCc0Pose, yaw: f32, end: Vec3, progress: f
         turn,
         end.length(),
         |u| end * u,
-        Base::Aisle,
+        Base::Open,
+    )
+}
+
+pub(super) fn approach_seat(
+    pose: &mut PlayerCc0Pose,
+    yaw: f32,
+    end: Vec3,
+    progress: f32,
+) -> [Vec3; 2] {
+    let turn = face(pose, yaw, progress);
+    place(
+        pose,
+        progress,
+        yaw,
+        turn,
+        end.length(),
+        |u| end * u,
+        Base::SeatApproach,
+    )
+}
+
+/// Leave a planted stance, stepping forward into the gap before
+/// turning through the narrow space between a chair and its table.
+pub(super) fn step_from(pose: &mut PlayerCc0Pose, yaw: f32, end: Vec3, progress: f32) -> [Vec3; 2] {
+    let turn = face(pose, yaw, progress);
+    let front = Quat::from_rotation_y(yaw) * Vec3::Z;
+    let depth = front * end.dot(front);
+    place(
+        pose,
+        progress,
+        yaw,
+        turn,
+        end.length(),
+        |u| end * u + depth * (u * (1. - u)),
+        Base::ChairTurn,
+    )
+}
+/// Follow the aisle to an opening before stepping inside. An offset
+/// mattress can share its footprint with a deep bedside unit.
+pub(super) fn step_via(
+    pose: &mut PlayerCc0Pose,
+    yaw: f32,
+    via: Vec3,
+    end: Vec3,
+    edge: f32,
+    progress: f32,
+) -> [Vec3; 2] {
+    let turn = face(pose, yaw, progress);
+    let a = via.length();
+    let b = via.distance(end);
+    place(
+        pose,
+        progress,
+        yaw,
+        turn,
+        a + b,
+        |u| {
+            let at = (a + b) * u;
+            if at < a {
+                via * (at / a)
+            } else if b > 1e-6 {
+                via.lerp(end, ((at - a) / b).min(1.))
+            } else {
+                end
+            }
+        },
+        Base::Edge {
+            far: edge,
+            near: edge.min(end.dot(Quat::from_rotation_y(yaw) * Vec3::Z) - 0.23),
+        },
     )
 }
 
 #[derive(Clone, Copy)]
 enum Base {
     Aisle,
+    Open,
+    SeatApproach,
+    ChairTurn,
+    Edge { near: f32, far: f32 },
     Tray,
 }
 
@@ -104,18 +178,27 @@ fn place(
     // Include the outer boot's arc and bound both yaw and side travel.
     let lateral = (Quat::from_rotation_y(-yaw) * at(1.)).x.abs();
     let intervals = intervals(length, turn, lateral);
-    let spread = ((0.074 * turn.abs() + 0.51 * lateral) / intervals).min(0.099);
+    let in_place = matches!(base, Base::Open) && length <= f32::EPSILON;
+    let spread = if in_place {
+        0.012 * (turn.abs() / intervals).min(1.)
+    } else {
+        ((0.074 * turn.abs() + 0.51 * lateral) / intervals).min(0.099)
+    };
     let turned = pivot(progress);
     // The first and last swings cover a half stride. Divide time by
     // distance, easing the root more than the transferring foot.
-    let phase = beats(progress, intervals);
+    // A short approach followed immediately by another turn gives
+    // the outer foot little time to settle. Keep the beats nearly
+    // even and share more of each handoff between the two feet.
+    let (phase, hold) = if matches!(base, Base::SeatApproach | Base::ChairTurn) {
+        ((progress * 0.86 + step * 0.14) * intervals, 0.20)
+    } else {
+        (beats(progress, intervals), 0.055)
+    };
     let beat = phase.round();
     let start = (beat - 0.5).max(0.);
     let duration = (beat + 0.5).min(intervals) - start;
-    // Both soles hold briefly across handover. This also preserves
-    // a stationary ankle when a sample falls to either side of a beat.
-    const HOLD: f32 = 0.055;
-    let u = ease(((phase - start) / duration - HOLD) / (1. - 2. * HOLD));
+    let u = ease(((phase - start) / duration - hold) / (1. - 2. * hold));
     let to_local = Quat::from_rotation_y(-pose.root_yaw);
     // Lead with the outside foot when stepping sideways.
     let side = (Quat::from_rotation_y(turn - yaw) * at(1. / intervals)).x;
@@ -143,9 +226,8 @@ fn place(
         } else {
             (stride(beat), beat)
         };
-        // Pin each ankle about its landing, with a wider base mid-turn.
-        // Allow the outside toe to open and let the inside foot swivel
-        // at the heel instead of turning both knees into one another.
+        // Keep the outside shoe facing the landing. The inside shoe
+        // swivels out to leave space between the two knees.
         let local = to_local * (landing - pose.root_offset);
         let phase = bearing / intervals;
         let twist = turn * (phase - turned);
@@ -155,14 +237,35 @@ fn place(
         // Arrive from the walking stance and widen only the shoe being
         // transferred. A confined turn starts and ends on the tray.
         let width = match base {
-            Base::Tray => 0.,
-            Base::Aisle => {
+            Base::Tray | Base::ChairTurn => 0.,
+            Base::Aisle | Base::Open | Base::SeatApproach | Base::Edge { .. } => {
                 (footing::half_width(0., 0.) - ankle.x.abs()) * (1. - phase)
                     + spread * (5. * phase * (1. - phase)).min(1.)
             }
         };
         let foot = ankle + Vec3::X * sign * width;
-        local + Quat::from_rotation_y(twist) * foot - ankle
+        let swivel = Quat::from_rotation_y(twist);
+        let mut local = local + swivel * foot - ankle;
+        if matches!(base, Base::Open | Base::SeatApproach | Base::ChairTurn) {
+            // With no edge to clear, rotate about the heel in room
+            // space. The ankle can arc over it as the toe opens.
+            let heel = footing::Rocker::contact_marks()[0];
+            local +=
+                swivel * heel - Quat::from_rotation_y(pose.foot_yaw[usize::from(right)]) * heel;
+        }
+        if let Base::Edge { near, far } = base {
+            // Both the ankle and its landing are fixed in room space. Test
+            // against the edge at the landing time, not the moving pelvis.
+            let q = Quat::from_rotation_y(yaw - pose.root_yaw);
+            let z = (Quat::from_rotation_y(-yaw) * landing
+                + Quat::from_rotation_y(turn * (phase - 1.)) * foot)
+                .z;
+            let inside = ease((phase - 0.40) / 0.35);
+            let edge = far + (near - far) * inside;
+            let pad = 0.220;
+            local += q * Vec3::Z * (edge + pad - z).max(0.);
+        }
+        local
     })
 }
 

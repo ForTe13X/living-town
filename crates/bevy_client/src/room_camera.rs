@@ -47,6 +47,13 @@ pub(crate) fn blend(
     mid
 }
 
+#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+pub(crate) enum ContactView {
+    Hidden,
+    Clear,
+    HandSide,
+}
+
 pub(crate) fn select(
     subject: Local,
     service: Option<(FloorRect, Local)>,
@@ -54,11 +61,15 @@ pub(crate) fn select(
     pull_in: impl Fn(Local) -> Local,
     clear: impl Fn(Local, Local, Option<FloorRect>) -> bool,
     same_room: impl Fn(Local) -> bool,
-    sees_contact: impl Fn(Local) -> bool,
+    sees_contact: impl Fn(Local) -> ContactView,
 ) -> (Local, Local) {
     let [x, z] = subject;
     let delta = |q: [i32; 2]| Vec2::new((q[0] - x) as f32, (q[1] - z) as f32);
-    let mut best = ((0, false, f32::NEG_INFINITY), subject, subject);
+    let mut best = (
+        (0, ContactView::Hidden, f32::NEG_INFINITY),
+        subject,
+        subject,
+    );
     for i in 0..24 {
         let (s, c) = (std::f32::consts::TAU * i as f32 / 24.).sin_cos();
         let eye = pull_in([x + (s * 3700.) as i32, z + (c * 3700.) as i32]);
@@ -110,7 +121,7 @@ pub(crate) fn select(
         // Give up a little distance to see past a cabinet end, while
         // still rejecting close-ups in the gap between person and wall.
         let framed = sees_contact(eye);
-        let clearance = if framed && distance >= 1200. {
+        let clearance = if framed != ContactView::Hidden && distance >= 1200. {
             15
         } else {
             (distance.min(1500.) / 100.).floor() as i32
@@ -146,7 +157,7 @@ mod tests {
                     |point| if point == turn([0, -3700]) { far } else { near },
                     |_, _, _| true,
                     |p| p == near,
-                    |_| false,
+                    |_| ContactView::Hidden,
                 );
                 assert_eq!(eye, far);
                 let (eye, _) = select(
@@ -162,7 +173,7 @@ mod tests {
                     },
                     |_, _, _| true,
                     |p| p == near,
-                    |_| false,
+                    |_| ContactView::Hidden,
                 );
                 assert_eq!(eye, turn([0, -1150]));
             }

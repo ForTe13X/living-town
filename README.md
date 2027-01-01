@@ -17,7 +17,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,746 Rust tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town overview: 144,000 square kilometer single-seed world with 10M-tree hierarchical voxel forests, 55.8 FPS with 4,000 citizens on RTX 4090, 613 100 percent CC0 PBR models with 6-room 3D audio, and 2,766 Rust tests" width="100%" />
   </picture>
 </p>
 
@@ -96,10 +96,10 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
   </picture>
 </p>
 
-- **Anatomical Citizens, Handrail Stair IK &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, toe-off stride roll, palm-guided handrail tracking across straight, turning, and spiral stairs, planted shelf-lip reaches, and shower-tray turn steps — paired with `6`-room 3D HRTF audio, `7`-floor landing-foot foley, reaching-hand shelf/page/bag/kitchen audio, and lossless PCM verification.
+- **Anatomical Citizens, Handrail Stair IK &amp; Surface Foley Audio:** Dual-resolution CC0 characters feature knuckle/tendon/nail-bed hands, pigmented eye islands with live glTF blink &amp; gaze expressions, all `48` hairlines fitted to moving scalps, tailored closures/cuffs/field packs/footwear, planted two-foot turns, Houdini two-grip chair pulls &amp; sits, palm-guided handrail tracking across straight, turning, and spiral stairs, wrist-frame stock handoffs with head tracking, and shower-tray turn steps — paired with `6`-room 3D HRTF audio, distinct timber-tread, meadow, woodland, pencil, thread-reel, and bound-book foley verified against lossless PCM.
 - **Fitted Venues, Live Houdini Preview &amp; Botanical Horizon:** Supervised Houdini batch kits cook verified fittings previewable directly in the client without rebuilding alongside live powered cinemas with sightline-priced seating, bookable hotels, public washrooms, staffed counters &amp; freight fulfillment; outdoors pairs forked birch &amp; curved crown-rim broadleaf sprays, open-whorl distant conifers, moss/litter/fern understory, live snowpack switching soil/crowns/cutaways together, 4-pass GPU fluid ground mist, and Ring-1 `512²` GPU VRCS caustics.
 - **Tensor-Network GI, Exact Ecology &amp; In-Crate SIMD:** `SLGI01` compresses 4D sky-diffuse and urban-canyon bounce GI `18.9×` (`53.8 dB` PSNR, `0` extra GPU taps); exact `ChristallerTtn`/`HybridRingTtn` resolves `420` settlements in **`34–40 µs`** (`+2.97×` AVX2+FMA); Euclidean wire-cost partitioning cuts cross-shard commutes `70.5% → 12.2%` across `102.4k` Merkle-sharded residents; plus zero-external-compiler Rust `AVX-512VBMI`/`AVX-512F` SIMD, `SLISP01` declarative rules, orthographic **`Plan`** / matte-poché **`3D`** / fog-free shadowed **`ArchViz`** views, Deferred SSR puddles, and `262k` GPU light clusters.
-- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,746`** Rust tests across Vulkan &amp; DirectX 12.
+- **Verified Performance &amp; Open Asset Craft:** **`55.8 FPS`** with `4,000` active citizens on RTX 4090, `144,000 km²` generated in `8.57 s`, paged regional saves verified across full weekly resident soaks, **`613`** `100%` CC0 full-PBR models audited across all 9 UE Fab asset-quality dimensions (`0` paid assets), and **`2,766`** Rust tests across Vulkan &amp; DirectX 12.
 
 ---
 
@@ -122,7 +122,7 @@ Real-time Vulkan captures from the native Rust &amp; Bevy client — `Plan | 3D 
 | **World Scale** | **`144,000 km²`** (`8.57 s` · `10M`-tree voxel forests · `34 µs` TTN) | Small neighborhoods | Exterior shells | Single map tile |
 | **Interiors &amp; Transit** | **`Plan` / `3D` / `ArchViz` rooms + drivable cars &amp; walkable rail/bus/ferry** | Lot loading screens | Non-playable shells | Top-down tiles |
 | **Visuals &amp; Audio** | **SLGI01 GI · 4-pass fluid mist · `512²` VRCS caustics · `6`-room 3D HRTF** | Preset loops | Ambient beds | Minimal |
-| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,746` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
+| **Assets &amp; Stack** | **Pure Rust + Bevy (`2,766` tests) · Houdini batch kits · `613` CC0 models** | Closed | Closed | Closed |
 
 ---
 
@@ -138,7 +138,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Run formatting, Clippy, and all 2,746 workspace tests
+# Run formatting, Clippy, and all 2,766 workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 
@@ -155,7 +155,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 
 ![Living Town 9-panel proof sheet showing 4th-floor apartment cutaway, top-down architectural Plan view, dawn reflecting-basin courtyard with climbing ivy, rain-slicked SSR plaza with upright umbrellas, shadowed Oak and Brass Tavern interior, sunlit woodland-edge wildflower meadow with forked birches and conifers, Houdini-fitted kitchen with live stock and foley audio, fitted multi-floor stairwell hall with oval mirror, and nocturnal lantern courtyard](docs/media/showcase-sheet.jpg)
 
-- **Latest ([`showcase-2027-01-01`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2027-01-01)):** Synced to `2,746`-test build retiring legacy gallery clips in favor of Houdini-fitted kitchen &amp; stairwell walks, woodland-edge meadow &amp; birch forest reels, dawn fluid-mist &amp; rainy-plaza captures, planted shelf-lip reaches, landing-foot foley, stills, refreshed 9-panel proof sheet &amp; checksums
+- **Latest ([`showcase-2027-01-01`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2027-01-01)):** Synced to `2,766`-test build featuring Houdini two-grip dining chairs, planted two-foot turns, wrist-frame stock handoffs, meadow/woodland/object foley, paged weekly-soak saves, woodland-edge meadow &amp; birch forest reels, Houdini-fitted kitchen &amp; stairwell walks, dawn fluid-mist &amp; rainy-plaza captures, stills, refreshed 9-panel proof sheet &amp; checksums
 - **Previous Releases:**
   [`2026-12-31`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-31) ·
   [`2026-12-29`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-29) ·

@@ -5,7 +5,7 @@ use std::{cmp::Reverse, collections::BTreeSet};
 use crate::{Point, Terrain};
 
 use super::{RegionalWorld, TractTile, UrbanCrossing, UrbanDistrict, crossings};
-use crate::regional::{BusLoop, BusStopKind, bus::walk_graph};
+use crate::regional::{BusLoop, BusStopKind, bus::WalkSurvey};
 
 const WALK_LIMIT: usize = 120;
 const MIN_SAVING: usize = 12;
@@ -69,8 +69,9 @@ pub(super) fn fit(
     let fieldhouse = world.park_fieldhouse_access(stop.destination)?;
     let fieldhouse_sidewalk = fieldhouse.sidewalk_mouth;
     let bus_boarding = stop.boarding;
-    let fieldhouse_routes = walk_graph(world, district, fieldhouse_sidewalk, WALK_LIMIT);
-    let bus_routes = walk_graph(world, district, bus_boarding, WALK_LIMIT);
+    let mut survey = WalkSurvey::new(world, district);
+    let fieldhouse_routes = survey.routes(fieldhouse_sidewalk, WALK_LIMIT);
+    let bus_routes = survey.routes(bus_boarding, WALK_LIMIT);
     let reserved = bus_stop_clearance(bus);
     let grid = district.grid;
     let street = grid.front + grid.block_depth;
@@ -89,7 +90,7 @@ pub(super) fn fit(
         if to_fieldhouse < MIN_SAVING || to_bus < MIN_SAVING {
             continue;
         }
-        let postal_routes = walk_graph(world, district, postal_sidewalk, WALK_LIMIT);
+        let postal_routes = survey.routes(postal_sidewalk, WALK_LIMIT);
         let postal_distance = |p| postal_routes.get(&p).map(|&(metres, _)| metres);
         for side in -grid.half_width + TURN_CLEARANCE..grid.half_width - TURN_CLEARANCE {
             let crossing = UrbanCrossing {

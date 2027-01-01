@@ -34,29 +34,51 @@ def _outer_radius(triangles, origin, direction, *, closed=True, field=None):
     a, b, c = triangles.transpose(1, 0, 2)
     edge1, edge2 = b - a, c - a
 
+    # Each triangle fits inside a sphere about its centroid. Pad it
+    # beyond the barycentric edge tolerance. Keep every forward ray
+    # within the cone tangent to that sphere, and every ray starting
+    # inside it. Only these candidates need exact intersections.
+    centre = (a.astype(float) + b + c) / 3
+    extent = np.maximum.reduce([((corner - centre)**2).sum(-1) for corner in (a, b, c)])
+
+    def cones(eye):
+        axis = centre - eye
+        horizon = (axis * axis).sum(-1) - 1.001 * extent - 1e-14
+        bound = np.where(horizon > 0, np.sqrt(horizon.clip(min=0)), -np.inf)
+        return axis.T, bound
+
+    # All crown and strand rays share one origin. Only the small
+    # set of rim probes needs a separate cone per hairline height.
+    shared = cones(origin[0]) if len(origin) and np.all(origin == origin[:1]) else None
+
     def project(o, d):
-        p = np.cross(d[:, None], edge2)
-        det = (p * edge1).sum(-1)
+        axes, bound = shared or cones(o[0])
+        row, face = np.nonzero(_unit(d.astype(float, copy=False)) @ axes >= bound)
+        p = np.cross(d[row], edge2[face])
+        det = (p * edge1[face]).sum(-1)
         valid = abs(det) > 1e-10
         inv = 1.0 / np.where(valid, det, 1.0)
-        t = o[:, None] - a
+        t = o[row] - a[face]
         u = (t * p).sum(-1) * inv
-        q = np.cross(t, edge1)
-        v = (d[:, None] * q).sum(-1) * inv
-        distance = (edge2 * q).sum(-1) * inv
+        q = np.cross(t, edge1[face])
+        v = (d[row] * q).sum(-1) * inv
+        distance = (edge2[face] * q).sum(-1) * inv
         hit = valid & (u >= -1e-5) & (v >= -1e-5) & (u + v <= 1.00001)
         distance = np.where(hit, distance, 0.)
+        far = np.zeros(len(d), distance.dtype)
+        np.maximum.at(far, row, distance)
         if field is None:
-            return distance.max(axis=1)
-        row = np.arange(len(o))
-        face = distance.argmax(axis=1)
-        if not np.all(distance[row, face] > 0.):
+            return far
+        if not np.all(far > 0.):
             raise ValueError("Missing surface at shape sample")
-        a0, a1, a2 = field[face].transpose(1, 0, 2)
-        return a0 + u[row, face, None] * (a1 - a0) + v[row, face, None] * (a2 - a0)
+        # Candidate pairs are in ray and face order, like dense argmax.
+        best = np.flatnonzero(distance == far[row])
+        chosen = best[np.unique(row[best], return_index=True)[1]]
+        a0, a1, a2 = field[face[chosen]].transpose(1, 0, 2)
+        return a0 + u[chosen, None] * (a1 - a0) + v[chosen, None] * (a2 - a0)
 
-    # Bound transient memory even on the sculpt. Fit once per body LOD.
-    step = 12
+    # Bound transient memory even on the sculpt.
+    step = max(1, 512_000 // max(len(a), 1)) if shared else 1
     radius = np.concatenate([
         project(origin[i:i + step], direction[i:i + step])
         for i in range(0, len(direction), step)

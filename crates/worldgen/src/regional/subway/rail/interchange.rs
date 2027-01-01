@@ -1,8 +1,8 @@
 //! Fit the pair of stations together where a coach already serves the district.
 use super::{
-    BETWEEN_PLATFORMS, COMPACT_SPAN, HALF_PLATFORM, Orientation, SubwayAtlas, SubwayRailLine,
-    SubwayRailStop, SubwayStation, TRAIN_TAIL, TRANSFER_BUDGET, at, below_clear, build_span, grade,
-    plan_roles_span, shift, street_section_span, surface_clear, sweep_with,
+    BETWEEN_PLATFORMS, COMPACT_SPAN, HALF_PLATFORM, Orientation, PlatformSurvey, SubwayAtlas,
+    SubwayRailLine, SubwayRailStop, SubwayStation, TRAIN_TAIL, TRANSFER_BUDGET, at, below_clear,
+    build_span, grade, plan_roles_span, shift, surface_clear, sweep_with,
 };
 use crate::{
     Point, Terrain,
@@ -123,6 +123,7 @@ fn entrances(
     let mut result = Vec::new();
     // Favor approaches reachable from the coach's local bus boarding contact.
     let mut signed = BTreeSet::new();
+    let mut survey = PlatformSurvey::new(world, district);
     for stop in [preferred_stop, 1 - preferred_stop] {
         let boarding = bus.stops[stop].boarding;
         let routes = walk_graph(world, district, boarding, TRANSFER_BUDGET);
@@ -137,8 +138,7 @@ fn entrances(
                 let origin = shift(mouth, inward, 1);
                 if atlas.sites.contains_key(&origin)
                     || !section(
-                        world,
-                        district,
+                        &mut survey,
                         Orientation {
                             origin,
                             inward,
@@ -187,7 +187,7 @@ fn entrances(
                     };
                     for &half_platform in candidate_halves {
                         if half_platform != COMPACT_SPAN
-                            && !section(world, district, orientation, half_platform, siting)
+                            && !section(&mut survey, orientation, half_platform, siting)
                         {
                             continue;
                         }
@@ -226,15 +226,16 @@ fn entrances(
 }
 
 fn section(
-    world: &RegionalWorld,
-    district: &UrbanDistrict,
+    survey: &mut PlatformSurvey<'_>,
     orientation: Orientation,
     half_platform: i32,
     siting: Siting,
 ) -> bool {
     if siting == Siting::Street {
-        return street_section_span(world, district, orientation, half_platform);
+        return survey.permits(orientation, half_platform);
     }
+    let world = survey.world;
+    let district = survey.district;
     if ![-1, -2]
         .into_iter()
         .all(|z| district.tile(orientation.point(0, z)) == Some(TractTile::Sidewalk))

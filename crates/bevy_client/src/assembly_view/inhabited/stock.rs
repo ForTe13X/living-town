@@ -414,16 +414,16 @@ impl DisplayCase {
         let first = mesh.positions.len();
         item(mesh, kind, Vec3::ZERO, 1., slot);
         let points = &mut mesh.positions[first..];
-        let (lo, hi) = points
-            .iter()
-            .map(|&p| Vec3::from_array(p))
-            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
-                (lo.min(p), hi.max(p))
-            });
+        let (lo, hi) = item_bounds(points);
         let size = hi - lo;
         let row = &self.decks[slot % self.decks.len()];
         let (mut base, pitch) = shelf_layout::front_pocket(&self.layout, slot, units);
-        let scale = row.unit_scale(size, pitch.x, pitch.y).min(0.35);
+        // Leave a finger's width above goods on the enclosed decks.
+        // The object in hand is built from this same fit.
+        let scale = row
+            .unit_scale(size, pitch.x, pitch.y)
+            .min((row.room - 0.024).max(0.) / size.y)
+            .min(0.35);
         // Face goods toward the standing aisle while keeping the full
         // depth of the unit inside its own pocket.
         base.z += size.z * scale * 0.5 - pitch.y * 0.46;
@@ -433,63 +433,50 @@ impl DisplayCase {
         }
         base + Vec3::new(0., size.y, -size.z) * (scale * 0.5)
     }
-
-    /// Closest material to the middle of the unit's front. A box alone
-    /// can put the hand in the air between two handles. Project onto
-    /// the actual triangles only on transfer, never for idle stock.
-    fn grip(&self, kind: ItemKind, slot: usize, units: usize) -> Option<Vec3> {
-        let mut mesh = Batch::default();
-        let goal = self.place(&mut mesh, kind, slot, units);
-        let mut nearest = None;
-        let mut best = f32::INFINITY;
-        let mut consider = |p: Vec3| {
-            let error = goal.distance_squared(p);
-            if error < best {
-                best = error;
-                nearest = Some(p);
-            }
-        };
-        for face in mesh.indices.chunks_exact(3) {
-            let [a, b, c] = [0, 1, 2].map(|i| Vec3::from_array(mesh.positions[face[i] as usize]));
-            let normal = (b - a).cross(c - a);
-            let edges = [(a, b), (b, c), (c, a)];
-            if let Some(n) = normal.try_normalize()
-                && edges
-                    .iter()
-                    .all(|&(u, v)| (v - u).cross(goal - u).dot(n) >= 0.)
-            {
-                consider(goal - n * n.dot(goal - a));
-            } else {
-                for (start, end) in edges {
-                    let line = end - start;
-                    let t = line.dot(goal - start) / line.length_squared().max(1e-12);
-                    consider(start + line * t.clamp(0., 1.));
-                }
-            }
-        }
-        nearest
-    }
 }
 
-fn bedroom_storage_grip(top: FittedTop, contents: &[ItemStack], item: ItemKind) -> Option<Vec3> {
-    let trays = match top {
-        FittedTop::LinenBridge => {
-            let mut count = 0;
-            let mut slot = None;
-            for stack in contents {
-                count += usize::from(stack.quantity);
-                if stack.item == item && stack.quantity != 0 {
-                    slot = Some(count - 1);
-                }
-            }
-            return DisplayCase::linen_bridge().grip(item, slot?, count);
+fn item_bounds(points: &[[f32; 3]]) -> (Vec3, Vec3) {
+    points
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p), hi.max(p))
+        })
+}
+
+/// Closest material to the middle of the unit's front. A box alone
+/// can put the hand in the air between two handles. Project onto
+/// the actual triangles only on transfer, never for idle stock.
+fn closest(mesh: &Batch, goal: Vec3) -> Option<Vec3> {
+    let mut nearest = None;
+    let mut best = f32::INFINITY;
+    let mut consider = |p: Vec3| {
+        let error = goal.distance_squared(p);
+        if error < best {
+            best = error;
+            nearest = Some(p);
         }
-        FittedTop::BedroomStorage { hanging } => bedroom_storage_trays(hanging),
-        _ => return None,
     };
-    item_grip(&trays, contents, item)
+    for face in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| Vec3::from_array(mesh.positions[face[i] as usize]));
+        let normal = (b - a).cross(c - a);
+        let edges = [(a, b), (b, c), (c, a)];
+        if let Some(n) = normal.try_normalize()
+            && edges
+                .iter()
+                .all(|&(u, v)| (v - u).cross(goal - u).dot(n) >= 0.)
+        {
+            consider(goal - n * n.dot(goal - a));
+        } else {
+            for (start, end) in edges {
+                let line = end - start;
+                let t = line.dot(goal - start) / line.length_squared().max(1e-12);
+                consider(start + line * t.clamp(0., 1.));
+            }
+        }
+    }
+    nearest
 }
-
 // A produce table has a front row for rolls and a back row for loose
 // goods. Reflowing both when a roll leaves moves jars through the
 // customer's hand. Keep rows independent, even when one is empty.
@@ -539,80 +526,209 @@ impl ProduceRows {
     }
 }
 
-fn shop_display_grip(
-    kind: worldgen::regional::ShopDisplayKind,
-    contents: &[ItemStack],
-    item: ItemKind,
-) -> Option<Vec3> {
-    if let Some(mut rows) = ProduceRows::new(kind, contents) {
-        for stack in contents {
-            if stack.quantity > 0 {
-                let (pos, pitch, _) = rows.advance(stack.item, usize::from(stack.quantity));
-                if stack.item == item {
-                    return Some(if item == ItemKind::Bread {
-                        crate::shop_bread::on_tray(pos, pitch).translation
-                    } else {
-                        pos + Vec3::Y * 0.05
-                    });
-                }
-            }
-        }
-        return None;
-    }
-    item_grip(shop_display_trays(kind), contents, item)
-}
-
-pub(in crate::assembly_view) fn furniture_grip(
-    (top, clear): (Vec3, Vec2),
-    contents: &[ItemStack],
-    item: ItemKind,
-) -> Option<Vec3> {
-    item_grip(
-        &[Tray {
-            top,
-            width: clear.x,
-            depth: clear.y,
-        }],
-        contents,
-        item,
-    )
-}
-
 fn sales_shelf_trays() -> [Tray; 2] {
     use super::super::retail_sales::{SUPPORT_DEPTH, SUPPORT_HEIGHTS, SUPPORT_WIDTH};
     SUPPORT_HEIGHTS.map(|y| Tray::deck(y, 0., SUPPORT_WIDTH, SUPPORT_DEPTH))
 }
 
-pub(in crate::assembly_view) fn fitted_grip(
-    top: FittedTop,
-    contents: &[ItemStack],
-    item: ItemKind,
-) -> Option<Vec3> {
-    match top {
-        FittedTop::BedroomStorage { .. } | FittedTop::LinenBridge => {
-            bedroom_storage_grip(top, contents, item)
-        }
-        FittedTop::Furniture(deck) => furniture_grip(deck, contents, item),
-        FittedTop::RetailSalesShelf => item_grip(&sales_shelf_trays(), contents, item),
-        FittedTop::ShopDisplay(kind) => shop_display_grip(kind, contents, item),
-        _ => None,
+impl FittedTop {
+    /// Ordinary loose goods share one placement for the still and moving unit.
+    /// Racks with clamps, recesses and mounted tools supply their own contacts.
+    fn loose_trays(self) -> Option<Vec<Tray>> {
+        Some(match self {
+            Self::Furniture((top, size)) | Self::Tray((top, size)) => vec![Tray {
+                top,
+                width: size.x,
+                depth: size.y,
+            }],
+            Self::BedroomStorage { hanging } => bedroom_storage_trays(hanging).to_vec(),
+            Self::RetailSalesShelf => sales_shelf_trays().to_vec(),
+            Self::ShopDisplay(kind) => shop_display_trays(kind).to_vec(),
+            Self::RetailReserve(kind) => retail_reserve_trays(kind).to_vec(),
+            Self::KitchenPantry => [0.821, 1.156]
+                .map(|h| Tray::deck(h, 0.060, 0.751, 0.323))
+                .to_vec(),
+            Self::ProduceCrates => [(0.40, -0.17), (0.68, 0.16)]
+                .map(|(h, z)| Tray::deck(h, z, 0.78, 0.27))
+                .to_vec(),
+            _ => return None,
+        })
     }
 }
 
-fn item_grip(trays: &[Tray], contents: &[ItemStack], item: ItemKind) -> Option<Vec3> {
-    let mut ordinal = 0;
-    for stack in contents {
-        ordinal += usize::from(stack.quantity);
-        if stack.item == item {
-            let total = contents
-                .iter()
-                .map(|stack| usize::from(stack.quantity))
-                .sum();
-            let (pos, _) = stock_pocket(trays, ordinal.checked_sub(1)?, total);
-            return Some(pos + Vec3::Y * 0.05);
+/// Compact recipe for one unit. Resolve geometry on transfer and reuse
+/// the same shelf recipe when the unit moves with the fingers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::assembly_view) enum Piece {
+    Pocket { base: Vec3, size: f32, slot: usize },
+    Bridge { slot: usize, units: usize },
+    Roll(Transform),
+    Jar(Vec3),
+}
+
+/// Material contacts in display space, before fitting the cabinet in the room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::assembly_view) struct Grip {
+    pub index: Vec3,
+    pub thumb: Option<Vec3>,
+}
+
+impl Grip {
+    fn single(index: Vec3) -> Self {
+        Self { index, thumb: None }
+    }
+
+    /// Reach over an exposed edge and oppose the thumb on the front.
+    /// Keep the lower finger out of the supporting deck. A thick packet
+    /// needs only the first few centimetres of its side. Both pads must
+    /// land on material, so handles and recesses can decline this grip.
+    fn edge(mesh: &Batch, front: Vec3) -> Option<Self> {
+        let (lo, hi) = item_bounds(&mesh.positions);
+        let size = hi - lo;
+        if !(0.010..=0.22).contains(&size.y) || size.x < 0.047 || !(0.018..=0.27).contains(&size.z)
+        {
+            return None;
+        }
+        let depth = (size.y * 0.49).clamp(0.012, 0.024).min(size.z * 0.43);
+        let index = closest(mesh, Vec3::new(front.x, hi.y, lo.z + depth))?;
+        let thumb = closest(
+            mesh,
+            Vec3::new(index.x, (index.y - 0.043).max(lo.y + 0.004), lo.z),
+        )?;
+        if size.y > 0.083 || size.x < 1.5 * size.y {
+            // A tall container needs a projecting lip. Probe the front
+            // just below the cap and require room to hook under it.
+            let rim = closest(mesh, Vec3::new(index.x, hi.y - 0.004, lo.z))?;
+            if index.y < hi.y - 0.003
+                || rim.z > lo.z + 0.005
+                || !(0.001..=0.012).contains(&(thumb.z - rim.z))
+                || thumb.y > rim.y - 0.016
+            {
+                return None;
+            }
+        }
+        let gap = index - thumb;
+        (gap.x.abs() < 0.005
+            && (0.006..=0.047).contains(&gap.y)
+            && (0.006..=0.029).contains(&gap.z)
+            && index.y >= hi.y - 0.012)
+            .then_some(Self {
+                index,
+                thumb: Some(thumb),
+            })
+    }
+}
+
+impl Piece {
+    fn pocket(bin: &StockContainer, kind: ItemKind, base: Vec3, pitch: Vec2, slot: usize) -> Self {
+        if bin.room == RoomKind::Retail && kind == ItemKind::Bread {
+            Self::Roll(crate::shop_bread::on_tray(base, pitch))
+        } else {
+            Self::Pocket {
+                base,
+                size: footprint(kind, pitch, false),
+                slot,
+            }
         }
     }
-    None
+
+    pub(in crate::assembly_view) fn geometry(self, kind: ItemKind) -> Option<(Batch, Vec3)> {
+        let mut mesh = Batch::default();
+        let goal = match self {
+            Self::Bridge { slot, units } => {
+                DisplayCase::linen_bridge().place(&mut mesh, kind, slot, units)
+            }
+            Self::Pocket { base, size, slot } => {
+                item(&mut mesh, kind, base, size, slot);
+                let (lo, hi) = item_bounds(&mesh.positions);
+                Vec3::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, lo.z)
+            }
+            Self::Roll(_) | Self::Jar(_) => return None,
+        };
+        Some((mesh, goal))
+    }
+
+    pub(in crate::assembly_view) fn model(self) -> Option<Transform> {
+        match self {
+            Self::Roll(pose) => Some(pose),
+            Self::Jar(p) => Some(Transform::from_translation(p)),
+            _ => None,
+        }
+    }
+    pub(in crate::assembly_view) fn contact(self, kind: ItemKind) -> Option<Grip> {
+        if let Self::Roll(pose) = self {
+            return Some(Grip::single(pose.translation));
+        }
+        if let Self::Jar(p) = self {
+            return Some(Grip::single(p + Vec3::Y * 0.105));
+        }
+        let (mesh, goal) = self.geometry(kind)?;
+        Grip::edge(&mesh, goal).or_else(|| closest(&mesh, goal).map(Grip::single))
+    }
+}
+
+pub(in crate::assembly_view) fn selected(
+    top: FittedTop,
+    bin: &StockContainer,
+    item: ItemKind,
+) -> Option<Piece> {
+    let contents = &bin.stacks;
+    // On produce stands each commodity has its own row and spacing.
+    if let FittedTop::ShopDisplay(kind) = top
+        && let Some(mut rows) = ProduceRows::new(kind, contents)
+    {
+        for stack in contents.iter().filter(|s| s.quantity > 0) {
+            let (p, pitch, slot) = rows.advance(stack.item, usize::from(stack.quantity));
+            if stack.item == item {
+                return Some(Piece::pocket(bin, item, p, pitch, slot));
+            }
+        }
+        return None;
+    }
+    let mut count = 0;
+    let mut last = None;
+    for stack in contents {
+        count += usize::from(stack.quantity);
+        if stack.item == item && stack.quantity != 0 {
+            last = Some(count - 1);
+        }
+    }
+    let slot = last?;
+    if matches!(top, FittedTop::LinenBridge) {
+        return Some(Piece::Bridge { slot, units: count });
+    }
+    let (base, pitch) = stock_pocket(&top.loose_trays()?, slot, count);
+    Some(Piece::pocket(bin, item, base, pitch, slot))
+}
+
+fn footprint(kind: ItemKind, pitch: Vec2, industrial: bool) -> f32 {
+    // Long tools can use their share of the full shelf width. Keep each
+    // stock unit inside its own pocket even on crowded or narrow trays.
+    let (width, depth, max_scale) = match kind {
+        ItemKind::SteelStock => (0.92, 0.21, 0.64),
+        ItemKind::SteelBlank | ItemKind::TurnedSleeve | ItemKind::BearingSleeve => {
+            (0.57, 0.57, 0.49)
+        }
+        ItemKind::Pencil | ItemKind::Timber | ItemKind::Toothbrush | ItemKind::Umbrella => {
+            (0.99, 0.28, 0.46)
+        }
+        ItemKind::Board | ItemKind::RoughBoard if industrial => (0.91, 0.32, 0.66),
+        ItemKind::Wrench => (0.96, 0.42, 0.42),
+        ItemKind::Notebook
+        | ItemKind::ReferenceBook
+        | ItemKind::Cloth
+        | ItemKind::Nails
+        | ItemKind::PreparedBreakfast
+        | ItemKind::GamingHandheld
+        | ItemKind::PastryBox
+        | ItemKind::WinterCoat
+        | ItemKind::BedLinens
+        | ItemKind::CastIronPan => (0.95, 0.72, 0.35),
+        _ => (0.97, 0.80, 0.30),
+    };
+    (pitch.x * 0.95 / width)
+        .min(pitch.y * 0.95 / depth)
+        .min(max_scale)
 }
 
 pub(in crate::assembly_view) fn display_with_tray(
@@ -688,38 +804,19 @@ pub(super) fn display_with_contact(
         depth,
     };
     let mut fabric = Batch::default();
-    let mut trays = Vec::with_capacity(2);
+    let mut trays = Vec::new();
     let cabinet =
         matches!(fitted_tray, Some(FittedTop::LinenBridge)).then(DisplayCase::linen_bridge);
-    if let Some(
-        FittedTop::Tray((top, size))
-        | FittedTop::Furniture((top, size))
-        | FittedTop::Bank((top, size)),
-    ) = fitted_tray
-    {
+    if let Some(rows) = fitted_tray.and_then(FittedTop::loose_trays) {
+        trays = rows;
+    } else if let Some(FittedTop::Bank((top, size))) = fitted_tray {
         trays.push(Tray {
             top,
             width: size.x,
             depth: size.y,
         });
-    } else if matches!(fitted_tray, Some(FittedTop::KitchenPantry)) {
-        for height in [0.821, 1.156] {
-            trays.push(tray(height, 0.060, 0.751, 0.323));
-        }
     } else if let Some(case) = &cabinet {
         trays.extend(case.layout);
-    } else if let Some(FittedTop::BedroomStorage { hanging }) = fitted_tray {
-        trays.extend(bedroom_storage_trays(hanging));
-    } else if matches!(fitted_tray, Some(FittedTop::ProduceCrates)) {
-        for (height, depth) in [(0.40, -0.17), (0.68, 0.16)] {
-            trays.push(tray(height, depth, 0.78, 0.27));
-        }
-    } else if let Some(FittedTop::ShopDisplay(kind)) = fitted_tray {
-        trays.extend_from_slice(shop_display_trays(kind));
-    } else if let Some(FittedTop::RetailReserve(kind)) = fitted_tray {
-        trays.extend_from_slice(retail_reserve_trays(kind));
-    } else if matches!(fitted_tray, Some(FittedTop::RetailSalesShelf)) {
-        trays.extend(sales_shelf_trays());
     } else if matches!(fitted_tray, Some(FittedTop::RecreationCart)) {
         trays.extend([tray(0.324, 0.0, 0.72, 0.52), tray(0.714, 0.0, 0.72, 0.52)]);
     } else if let Some(FittedTop::IndustrialRack(kind)) = fitted_tray {
@@ -879,37 +976,11 @@ pub(super) fn display_with_contact(
                 let (p, pitch) = stock_pocket(&trays, slot, slots);
                 (p, pitch, slot)
             };
-            // Long tools can use their share of the full shelf width. Keep each
-            // stock unit inside its own pocket even on crowded or narrow trays.
-            let (width, depth, max_scale) = match stack.item {
-                ItemKind::SteelStock => (0.92, 0.21, 0.64),
-                ItemKind::SteelBlank | ItemKind::TurnedSleeve | ItemKind::BearingSleeve => {
-                    (0.57, 0.57, 0.49)
-                }
-                ItemKind::Pencil | ItemKind::Timber | ItemKind::Toothbrush | ItemKind::Umbrella => {
-                    (0.99, 0.28, 0.46)
-                }
-                ItemKind::Board | ItemKind::RoughBoard
-                    if matches!(fitted_tray, Some(FittedTop::IndustrialRack(_))) =>
-                {
-                    (0.91, 0.32, 0.66)
-                }
-                ItemKind::Wrench => (0.96, 0.42, 0.42),
-                ItemKind::Notebook
-                | ItemKind::ReferenceBook
-                | ItemKind::Cloth
-                | ItemKind::Nails
-                | ItemKind::PreparedBreakfast
-                | ItemKind::GamingHandheld
-                | ItemKind::PastryBox
-                | ItemKind::WinterCoat
-                | ItemKind::BedLinens
-                | ItemKind::CastIronPan => (0.95, 0.72, 0.35),
-                _ => (0.97, 0.80, 0.30),
-            };
-            let footprint = (pitch.x * 0.95 / width)
-                .min(pitch.y * 0.95 / depth)
-                .min(max_scale);
+            let footprint = footprint(
+                stack.item,
+                pitch,
+                matches!(fitted_tray, Some(FittedTop::IndustrialRack(_))),
+            );
             if bin.room == RoomKind::Retail && stack.item == ItemKind::Bread {
                 // All decks, including the fitted sales shelf, report their
                 // actual final unit. The old batching path remains for previews.
@@ -2762,6 +2833,8 @@ mod tests {
         let case = DisplayCase::linen_bridge();
         let kit = Kit::builtin("survey").expect("standard kit");
         let items = [
+            Spool,
+            Beans,
             WinterCoat,
             Cloth,
             Detergent,
@@ -2823,10 +2896,25 @@ mod tests {
                 assert!((bottom - t.y - 0.001).abs() < 1e-5);
                 assert!((grip.y - (bottom + highest) * 0.5).abs() < 1e-5);
                 if slot % 2 == 1 {
-                    let pad =
-                        bedroom_storage_grip(top, &bin.stacks, kind).expect("material to grip");
+                    let piece = selected(top, &bin, kind).expect("selected unit");
+                    let grip = piece.contact(kind).expect("material to grip");
+                    let pad = grip.index;
+                    if matches!(kind, Spool | Beans) && n <= 6 {
+                        assert!(grip.thumb.is_some(), "{kind:?} rim at {n} stacks");
+                        assert!(highest <= t.y + t.room - 0.022);
+                    }
+                    if let Some(thumb) = grip.thumb {
+                        let unit = piece.geometry(kind).unwrap().0;
+                        assert!(pad.y > thumb.y && pad.z > thumb.z && thumb.y >= bottom - 1e-6);
+                        for p in [pad, thumb] {
+                            assert!(closest(&unit, p).unwrap().distance(p) < 1e-5);
+                        }
+                    }
                     assert!(pad.z < -0.10, "{kind:?} inaccessible point {pad:?}");
-                    assert_eq!(case.grip(kind, slot, 2 * n), Some(pad));
+                    assert_eq!(
+                        piece.geometry(kind).unwrap().0.positions,
+                        batch.positions[start..]
+                    );
                     assert!(pad.y >= bottom - 1e-6 && pad.y <= highest + 1e-6);
                     assert!((pad.x - center.x).abs() < pitch.x * 0.5);
                     assert!((pad.z - center.z).abs() < pitch.y * 0.5);
@@ -2834,7 +2922,7 @@ mod tests {
             }
             assert_eq!(mesh.positions, regular.positions);
             assert_eq!(fabric.positions, cloth.positions);
-            assert!(bedroom_storage_grip(top, &bin.stacks, Bread).is_none());
+            assert!(selected(top, &bin, Bread).is_none());
         }
     }
 
@@ -3086,13 +3174,19 @@ mod tests {
                 assert_eq!(last, units.last().copied());
                 assert_eq!(
                     last.map(|pose| pose.translation),
-                    shop_display_grip(kind, &bin.stacks, Bread)
+                    selected(FittedTop::ShopDisplay(kind), &bin, Bread)
+                        .and_then(|unit| unit.contact(Bread))
+                        .map(|grip| grip.index)
                 );
+                let jar = selected(FittedTop::ShopDisplay(kind), &bin, Preserves).unwrap();
+                let single = jar.geometry(Preserves).unwrap().0;
                 assert!(other.positions.len() >= 960);
+                assert!(other.positions.ends_with(&single.positions));
+                assert!(other.colors.ends_with(&single.colors));
                 let kept = (
                     other.positions,
                     other.colors,
-                    shop_display_grip(kind, &bin.stacks, Preserves).unwrap(),
+                    jar.contact(Preserves).unwrap(),
                 );
                 assert_eq!(&kept, reference.get_or_insert_with(|| kept.clone()));
                 if seen.is_empty() {

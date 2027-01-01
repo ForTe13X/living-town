@@ -23,7 +23,7 @@ pub use crate::character_cast::{
 mod coils;
 mod panels;
 pub(crate) use coils::Coils;
-pub(crate) use panels::{Front, Panels};
+pub(crate) use panels::{Panel, Panels};
 
 /// Canonical repo-relative manifest path.
 pub const CHARACTER_MANIFEST_REPO_PATH: &str = "assets/kits/characters/character_manifest.json";
@@ -1956,8 +1956,10 @@ mod tests {
         let panels = registry.panels.as_ref().expect("shared closures");
         let mut material = StandardMaterial::default();
         let mut pages = std::collections::HashSet::new();
-        for slot in [2, 3, 7, 8, 24, 25, 30, 31, 32, 88, 99] {
-            panels.dress(Front::for_slot(slot).expect("panel"), &mut material);
+        for slot in [
+            2, 3, 7, 8, 12, 14, 15, 17, 18, 19, 20, 23, 24, 25, 30, 31, 32, 88, 99,
+        ] {
+            panels.dress(Panel::for_slot(slot).expect("panel"), &mut material);
             assert_eq!(material.base_color_channel, bevy::mesh::UvChannel::Uv1);
             assert_eq!(material.normal_map_channel, bevy::mesh::UvChannel::Uv0);
             let page = material.base_color_texture.as_ref().expect("panel image");
@@ -1973,7 +1975,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(pages.len(), 6);
+        assert_eq!(pages.len(), 8);
         let diffuse = images
             .get(coil_map)
             .expect("coil atlas")

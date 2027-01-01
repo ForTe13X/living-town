@@ -1,7 +1,7 @@
 //! Project loose stock and hand contacts on outdoor fixtures.
 use super::*;
 use crate::Expedition;
-use inhabited::stock::{FittedTop, display_with_tray, furniture_grip};
+use inhabited::stock::{self, FittedTop, display_with_tray};
 use sandbox_world::stock::{ItemKind, ItemStack, StockContainer};
 
 pub(super) const FARM_SUPPORT: (Vec3, Vec2) =
@@ -149,7 +149,12 @@ fn feed_intake(world: &Sandbox, point: Point) -> Option<StockContainer> {
     })
 }
 
-pub(super) fn grip(world: &Sandbox, source: &StockContainer, item: ItemKind) -> Option<Vec3> {
+pub(super) fn grip(
+    world: &Sandbox,
+    source: &StockContainer,
+    item: ItemKind,
+    taking: bool,
+) -> Option<ShelfTarget> {
     if source.at.level != 0 {
         return None;
     }
@@ -163,9 +168,10 @@ pub(super) fn grip(world: &Sandbox, source: &StockContainer, item: ItemKind) -> 
         // The intake handle is at the front-right edge of the mounted hopper.
         let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(farm.feed.facing));
         return Some(
-            ground_rel(point, world.player())
+            (ground_rel(point, world.player())
                 + Vec3::Y * FLOOR
-                + turn * Vec3::new(0.329, 0.594, -0.062),
+                + turn * Vec3::new(0.329, 0.594, -0.062))
+            .into(),
         );
     }
     let support = match world.worldgen() {
@@ -207,12 +213,18 @@ pub(super) fn grip(world: &Sandbox, source: &StockContainer, item: ItemKind) -> 
         }
         _ => FRONTAGE_SUPPORT,
     };
-    let contact = furniture_grip(support, &source.stacks, item)?;
+    let piece = stock::selected(FittedTop::Furniture(support), source, item)?;
     let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(source.facing));
     let height = if support == super::feed_mill::DECK {
         FLOOR
     } else {
         PAVEMENT_HEIGHT
     };
-    Some(ground_rel(point, world.player()) + Vec3::Y * height + turn * contact)
+    ShelfTarget::from_piece(
+        piece,
+        item,
+        taking,
+        turn,
+        ground_rel(point, world.player()) + Vec3::Y * height,
+    )
 }

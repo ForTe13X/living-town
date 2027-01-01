@@ -29,9 +29,7 @@ use crate::save::{SAVE_SCHEMA_VERSION, SaveError, Snapshot, TownLayout};
 use crate::stock::{ItemKind, ItemStack, PastureYieldTotals, StockSnapshot};
 use crate::tiers::{TIER1_DEMOTE_M, TierSim};
 use crate::utilities_sim::{DistrictUtilityOverride, UtilityOutageReason};
-use flate2::{
-    Compress, Compression, FlushCompress, Status, read::DeflateDecoder, write::DeflateEncoder,
-};
+use flate2::{Compress, Compression, FlushCompress, Status, read::DeflateDecoder};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -43,7 +41,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use worldgen::{Point, storeys::StoreyPosition};
 
+mod pages;
+
 pub const BINARY_SAVE_MAGIC: [u8; 8] = *b"SLSAVE01";
+/// Original single-stream container, also used by county shards. Larger
+/// world snapshots use the paged encoding in the same SLSAVE01 envelope.
 pub const BINARY_FORMAT_VERSION: u32 = 1;
 pub const SAVE_BLOCK_SIZE: i32 = 16;
 pub const MAX_BINARY_SAVE_BYTES: usize = 64 * 1024 * 1024;
@@ -1566,14 +1568,6 @@ fn compress_deflate_into(
     }
 }
 
-fn compress_deflate(raw: &[u8]) -> Result<Vec<u8>, SaveError> {
-    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 32), Compression::fast());
-    enc.write_all(raw)
-        .map_err(|e| SaveError::Binary(format!("deflate write failed: {e}")))?;
-    enc.finish()
-        .map_err(|e| SaveError::Binary(format!("deflate finish failed: {e}")))
-}
-
 fn decompress_deflate(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, SaveError> {
     if expected_len > MAX_BLOCK_UNCOMPRESSED_BYTES {
         return Err(SaveError::Binary(
@@ -2178,14 +2172,8 @@ impl crate::Sandbox {
             total_agent_slots: self.agents.slot_len() as u32,
             living_world: LivingWorldBinarySnapshot::from_sandbox(self, parallel)?,
         };
-        let global_raw = serde_json::to_vec(&global_env)?;
-        if global_raw.len() > MAX_BLOCK_UNCOMPRESSED_BYTES {
-            return Err(SaveError::Binary(
-                "global state exceeds the load limit".into(),
-            ));
-        }
-        let global_hash = *blake3::hash(&global_raw).as_bytes();
-        let global_compressed = compress_deflate(&global_raw)?;
+        let global = pages::encode(&global_env)?;
+        drop(global_env);
 
         // Partition SoA agents into 16x16 blocks (tile edits are validated in GlobalSnapshotBody).
         let tile_blocks: FxHashMap<(i32, i32), DirtyTileBlock> = FxHashMap::default();
@@ -2296,7 +2284,7 @@ impl crate::Sandbox {
             .map(|b| 52 + b.compressed_bytes.len())
             .sum();
         // A write must never replace a valid save with bytes the reader rejects.
-        let est_size = 80 + global_compressed.len() + batches_bytes + lazy_bytes + 32;
+        let est_size = 80 + global.bytes.len() + batches_bytes + lazy_bytes + 32;
         if total_chunks > MAX_BINARY_CHUNKS || est_size > MAX_BINARY_SAVE_BYTES {
             return Err(SaveError::Binary(
                 "binary save exceeds the load limit".into(),
@@ -2304,16 +2292,16 @@ impl crate::Sandbox {
         }
         let mut out = Vec::with_capacity(est_size);
         out.extend_from_slice(&BINARY_SAVE_MAGIC);
-        write_u32(&mut out, BINARY_FORMAT_VERSION);
+        write_u32(&mut out, global.format);
         write_u32(&mut out, SAVE_SCHEMA_VERSION);
         write_u32(&mut out, self.generation_version());
         write_u64(&mut out, self.seed());
         write_u64(&mut out, self.inhabitant_tick());
-        write_u32(&mut out, global_raw.len() as u32);
-        write_u32(&mut out, global_compressed.len() as u32);
-        out.extend_from_slice(&global_hash);
+        write_u32(&mut out, global.raw_len as u32);
+        write_u32(&mut out, global.bytes.len() as u32);
+        out.extend_from_slice(&global.checksum);
         write_u32(&mut out, total_chunks as u32);
-        out.extend_from_slice(&global_compressed);
+        out.extend_from_slice(&global.bytes);
 
         for batch in &batch_bufs {
             out.extend_from_slice(batch);
@@ -2428,7 +2416,7 @@ impl crate::Sandbox {
             return Err(SaveError::Binary("invalid binary save magic".into()));
         }
         let format_version = cur.read_u32()?;
-        if format_version != BINARY_FORMAT_VERSION {
+        if !matches!(format_version, BINARY_FORMAT_VERSION | pages::PAGED) {
             return Err(SaveError::UnsupportedSchema(format_version));
         }
         let schema_version = cur.read_u32()?;
@@ -2447,12 +2435,13 @@ impl crate::Sandbox {
         }
 
         let global_compressed = cur.take(global_compressed_len)?;
-        let global_raw = decompress_deflate(global_compressed, global_uncompressed_len)?;
+        let global_raw = pages::decode(format_version, global_compressed, global_uncompressed_len)?;
         if *blake3::hash(&global_raw).as_bytes() != global_hash {
             return Err(SaveError::CorruptChecksum);
         }
 
         let mut global_owned: GlobalBinarySnapshotOwned = serde_json::from_slice(&global_raw)?;
+        drop(global_raw);
         if existing.is_some_and(|world| !global_owned.snapshot.same_source(world)) {
             return Err(SaveError::Binary(
                 "This save belongs to another world. Use a different slot.".into(),

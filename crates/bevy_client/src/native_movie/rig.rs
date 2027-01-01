@@ -2,11 +2,11 @@
 //! time. These belong to the fixed movie ledger, never to the simulation.
 use crate::{
     Expedition, ExplorerView,
-    assembly_view::station_pose,
+    assembly_view::{HeldUnit, station_pose},
     character_cast::Cc0BoneRole,
     explorer_figure::{ExplorerCc0Player, PlayerCc0BoneRest, PlayerCc0Pose},
 };
-use bevy::{ecs::system::SystemParam, prelude::*};
+use bevy::{camera::primitives::Aabb, ecs::system::SystemParam, prelude::*};
 use serde::Serialize;
 
 #[derive(Resource)]
@@ -18,7 +18,16 @@ pub(crate) struct Sampler<'w, 's> {
     actor: Query<'w, 's, (Entity, &'static GlobalTransform), With<ExplorerCc0Player>>,
     explorer: Query<'w, 's, (&'static GlobalTransform, &'static PlayerCc0Pose), With<ExplorerView>>,
     bones: Query<'w, 's, (&'static PlayerCc0BoneRest, &'static GlobalTransform)>,
-    camera: Query<'w, 's, &'static GlobalTransform, With<Camera3d>>,
+    articles: Query<
+        'w,
+        's,
+        (
+            &'static HeldUnit,
+            &'static GlobalTransform,
+            Option<&'static Aabb>,
+        ),
+    >,
+    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera3d>>,
 }
 
 type Point = [f32; 3];
@@ -31,9 +40,12 @@ struct Side {
     wrist: Option<Point>,
     palm: Option<Point>,
     index: Option<Point>,
+    thumb: Option<Point>,
     knee: Option<Point>,
     ankle: Option<Point>,
     toe: Option<Point>,
+    heel: Option<Point>,
+    ball: Option<Point>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +66,44 @@ struct Rail {
     center: Point,
 }
 
+/// Requested hand and actual grip on the propagated mesh. A missing or
+/// duplicate model never supplies a successful measurement.
+#[derive(Serialize)]
+struct Carry {
+    hand: usize,
+    item: String,
+    taking: bool,
+    grip: Option<Point>,
+    pinch: bool,
+    thumb: Option<Point>,
+    frame_extent: Option<f32>,
+}
+
+// Project the propagated mesh bounds, independently of any automatic aim.
+// 1.0 reaches an edge of the image. This says nothing about occlusion.
+fn frame_extent(
+    (camera, eye): (&Camera, &GlobalTransform),
+    model: &GlobalTransform,
+    bounds: &Aabb,
+) -> Option<f32> {
+    let center = Vec3::from(bounds.center);
+    let half = Vec3::from(bounds.half_extents);
+    let mut edge = 0.0_f32;
+    for x in [-half.x, half.x] {
+        for y in [-half.y, half.y] {
+            for z in [-half.z, half.z] {
+                let corner = model.transform_point(center + Vec3::new(x, y, z));
+                let ndc = camera.world_to_ndc(eye, corner)?;
+                if !ndc.is_finite() || !(0.0..=1.0).contains(&ndc.z) {
+                    return None;
+                }
+                edge = edge.max(ndc.xy().abs().max_element());
+            }
+        }
+    }
+    Some(edge)
+}
+
 #[derive(Serialize)]
 pub(super) struct Sample {
     cell: [i32; 2],
@@ -67,6 +117,7 @@ pub(super) struct Sample {
     head_forward: Option<Point>,
     targets: Option<Targets>,
     rail: Option<Rail>,
+    carry: Option<Carry>,
     left: Side,
     right: Side,
 }
@@ -89,13 +140,32 @@ impl Sampler<'_, '_> {
                 .camera
                 .single()
                 .ok()
-                .map(|cam| (cam.translation() - origin).to_array()),
+                .map(|(_, cam)| (cam.translation() - origin).to_array()),
             posture: format!("{:?}", pose.sim_posture),
             root: (root.translation() - origin).to_array(),
             forward: (root.rotation() * Vec3::Z).to_array(),
             hips: None,
             head: None,
             head_forward: None,
+            carry: expedition.shelf_reach.as_ref().and_then(|reach| {
+                let (unit, hand, _) = reach.carried(&expedition.world)?;
+                let held = self.articles.single().ok().filter(|(held, ..)| {
+                    held.hand == hand && held.kind == unit.kind && held.taking == unit.taking
+                });
+                let contact =
+                    |p: Vec3, tf: &GlobalTransform| (tf.transform_point(p) - origin).to_array();
+                Some(Carry {
+                    hand,
+                    item: format!("{:?}", unit.kind),
+                    taking: unit.taking,
+                    grip: held.map(|(h, p, _)| contact(h.grip, p)),
+                    pinch: unit.opposition().is_some(),
+                    thumb: held.and_then(|(h, p, _)| h.thumb.map(|q| contact(q, p))),
+                    frame_extent: held.and_then(|(_, p, aabb)| {
+                        frame_extent(self.camera.single().ok()?, p, aabb?)
+                    }),
+                })
+            }),
             rail: expedition
                 .stair_motion
                 .as_ref()
@@ -162,6 +232,23 @@ impl Sampler<'_, '_> {
                     side.palm = Some((tf.transform_point(mark) - origin).to_array());
                 }
                 LFinger {
+                    digit: 0,
+                    phalanx: 3,
+                }
+                | RFinger {
+                    digit: 0,
+                    phalanx: 3,
+                } => {
+                    let side = if matches!(bone.role, RFinger { .. }) {
+                        &mut sample.right
+                    } else {
+                        &mut sample.left
+                    };
+                    side.thumb = Some(
+                        (tf.transform_point(Vec3::new(0., 0.020, -0.002)) - origin).to_array(),
+                    );
+                }
+                LFinger {
                     digit: 1,
                     phalanx: 3,
                 } => sample.left.index = pad(),
@@ -171,8 +258,17 @@ impl Sampler<'_, '_> {
                 } => sample.right.index = pad(),
                 LShin => sample.left.knee = joint(),
                 RShin => sample.right.knee = joint(),
-                LFoot => sample.left.ankle = joint(),
-                RFoot => sample.right.ankle = joint(),
+                LFoot | RFoot => {
+                    let side = if matches!(bone.role, LFoot) {
+                        &mut sample.left
+                    } else {
+                        &mut sample.right
+                    };
+                    side.ankle = joint();
+                    let bind = bone.rest_world_rot.inverse();
+                    [side.heel, side.ball] = crate::unified_motion::stride::Rocker::contact_marks()
+                        .map(|mark| Some((tf.transform_point(bind * mark) - origin).to_array()));
+                }
                 LToe => sample.left.toe = joint(),
                 RToe => sample.right.toe = joint(),
                 _ => {}

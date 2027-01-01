@@ -102,6 +102,8 @@ mod regional_urban_link;
 #[cfg(feature = "legacy-worldgen")]
 #[path = "regional/residential_front_walks.rs"]
 mod residential_front_walks;
+#[path = "support/surveys.rs"]
+mod surveys;
 #[cfg(feature = "legacy-worldgen")]
 #[path = "regional/tract_compound.rs"]
 mod tract_compound;

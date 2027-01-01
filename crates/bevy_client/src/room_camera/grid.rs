@@ -1,7 +1,7 @@
 //! Architectural perspective while controlling a resident or using a
 //! fixture. A thin boundary can block the lens even when both cells are
 //! walkable. Keep coordinates local to the actor until the final transform.
-use super::{FloorRect, Local};
+use super::{ContactView, FloorRect, Local};
 use crate::Expedition;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
@@ -151,9 +151,9 @@ impl Sight {
             })
     }
 
-    fn sees_grip(&self, eye: Local) -> bool {
+    fn grip_view(&self, eye: Local) -> ContactView {
         let (Some(display), Some(grip)) = (self.service, self.grip) else {
-            return false;
+            return ContactView::Hidden;
         };
         let xy = |[x, z]: Local| Vec2::new(x as f32, z as f32);
         let aisle = -xy(display.center()).normalize_or_zero();
@@ -165,12 +165,31 @@ impl Sight {
         // narrow aisle the camera can also see over the resident's head.
         let t = (-at.dot(line) / line.length_squared().max(1.)).clamp(0., 1.);
         let y = grip.y + (self.eye_height.clamp(0.65, 2.12) - grip.y) * t;
-        ray.dot(aisle) >= 0.62
-            && (ray.perp_dot(at).abs() >= 300. || y >= 1.76)
-            && self.clear(eye, target, Some(display))
+        if ray.dot(aisle) < 0.62
+            || (ray.perp_dot(at).abs() < 300. && y < 1.76)
+            || !self.clear(eye, target, Some(display))
+        {
+            return ContactView::Hidden;
+        }
+        // Facing the rack, the elbow passes on the side of this lane.
+        // Prefer that shoulder when both sides have clear sight lines.
+        if at.perp_dot(aisle) * xy(eye).perp_dot(aisle) > 0. {
+            ContactView::HandSide
+        } else {
+            ContactView::Clear
+        }
     }
 
     fn compose(&self, floor: &FloorPlan, subject: Local, prior: Option<Local>) -> (Local, Local) {
+        // A lean of a few millimetres can tip the ranking between
+        // opposite walls. A handoff is planted at the approach. Keep
+        // that composition while it still clears the moving body.
+        if self.grip.is_some() && subject != [0, 0] {
+            let framed = self.compose(floor, [0, 0], prior);
+            if framed.0 != [0, 0] && self.clear(framed.0, subject, None) {
+                return framed;
+            }
+        }
         let [sx, sz] = subject;
         let pull = |[x, z]: Local| {
             (1..=24)
@@ -192,7 +211,7 @@ impl Sight {
                 );
                 floor.cell(tile) == self.room
             },
-            |eye| self.sees_grip(eye),
+            |eye| self.grip_view(eye),
         )
     }
 
@@ -200,7 +219,7 @@ impl Sight {
         let mid = super::blend(old, eye, subject, amount, |from, to| {
             self.clear(from, to, None)
         });
-        if self.sees_grip(eye) && !self.sees_grip(mid) {
+        if self.grip_view(eye) > self.grip_view(mid) {
             eye
         } else {
             mid
@@ -234,6 +253,52 @@ fn frame_reach(eye: Vec3, forward: Vec3, face: Vec3, grip: Vec3, fov: f32) -> Ve
         return forward;
     }
     Quat::IDENTITY.slerp(Quat::from_rotation_arc(forward, center), 1. - slack / angle) * forward
+}
+
+/// A shelf transfer sweeps from the display down to the hand at rest.
+/// Fit this whole path once, independent of the transient wrist pose.
+/// Work in camera space so the slack also holds on a narrow screen.
+fn transfer_frame(
+    eye: Vec3,
+    head: Vec3,
+    grip: Vec3,
+    low: Vec3,
+    aspect: f32,
+    fov: f32,
+) -> Option<(Vec3, f32)> {
+    let ray = |p: Vec3| (p - eye).xz().try_normalize();
+    let axis = (ray(head)? + ray(grip)?).try_normalize()?;
+    let rays = [head, grip, low].map(|point| {
+        let v = point - eye;
+        (axis.dot(v.xz()), v.y, axis.perp_dot(v.xz()).abs())
+    });
+    let mut bottom = f32::INFINITY;
+    let mut top = f32::NEG_INFINITY;
+    for (depth, lift, _) in rays {
+        if depth <= 0. {
+            return None;
+        }
+        let angle = lift.atan2(depth);
+        bottom = bottom.min(angle);
+        top = top.max(angle);
+    }
+    let (s, c) = (0.5 * (top + bottom)).sin_cos();
+    let mut radius = (0.5 * (top - bottom)).tan();
+    for (depth, lift, across) in rays {
+        let z = depth * c + lift * s;
+        if z <= 0.2 {
+            return None;
+        }
+        radius = radius.max(across / (z * aspect));
+    }
+    // Retain the requested lens whenever it already covers the action.
+    let aperture = (2. * (radius / 0.88).atan()).max(fov);
+    let forward = Vec3::new(axis.x * c, s, axis.y * c);
+    let widest = std::f32::consts::FRAC_PI_2;
+    if aperture > widest {
+        return Some((frame_reach(eye, forward, head, grip, widest), widest));
+    }
+    Some((forward, aperture))
 }
 
 fn automatic(exp: &Expedition) -> bool {
@@ -400,7 +465,7 @@ pub(crate) fn finish_aim(
     bones: Query<&crate::explorer_figure::PlayerCc0BoneRest>,
     mut view: ParamSet<(
         bevy::transform::helper::TransformHelper,
-        Query<(&mut Transform, &Projection), crate::CameraOnly>,
+        Query<(&mut Transform, &mut Projection), crate::CameraOnly>,
     )>,
 ) {
     let Some(roll) = pending.roll.take() else {
@@ -421,33 +486,49 @@ pub(crate) fn finish_aim(
         Some(transform.translation() + axes * crate::explorer_figure::CROWN * transform.scale().y)
     });
     let mut cameras = view.p1();
-    let (Ok((root, pose)), Ok((mut camera, Projection::Perspective(lens)))) =
+    let (Ok((root, pose)), Ok((mut camera, mut projection))) =
         (player.single(), cameras.single_mut())
     else {
         return;
     };
+    let Projection::Perspective(lens) = &*projection else {
+        return;
+    };
 
     // During the first frame the rig can still be loading.
-    // Only turn the camera. The wall tests have already placed its eye.
+    // The wall tests have already placed the eye.
     let eye = camera.translation;
     let crown = measured.unwrap_or_else(|| {
         root.translation + pose.root_offset + crate::explorer_figure::crown_offset(pose)
     });
-    let forward = frame_reach(eye, *camera.forward(), crown, crown, lens.fov);
-    let mut aimed = Transform::from_translation(eye).looking_to(forward, Vec3::Y);
-    if let Some(hand) = exp
-        .shelf_reach
-        .as_ref()
-        .and_then(|visit| visit.contact(&exp.world))
+    let mut forward = frame_reach(eye, *camera.forward(), crown, crown, lens.fov);
+    if let Some(visit) = exp.shelf_reach.as_ref()
+        && let Some(grip) = visit.framed_grip(&exp.world)
     {
-        let progress = hand.engagement();
-        let t = progress * progress * (3. - 2. * progress);
-        let grip =
-            crate::explorer_position(&exp.world) - crate::ground(exp.render_origin) + hand.grip;
-        let direction = frame_reach(eye, forward, crown, grip, lens.fov);
-        let facing = aimed.looking_to(direction, Vec3::Y);
-        aimed.rotation = aimed.rotation.slerp(facing.rotation, t);
+        let feet = crate::explorer_position(&exp.world) - crate::ground(exp.render_origin);
+        let toward =
+            crate::ground_rel(visit.fixture().point, exp.world.player()).normalize_or_zero();
+        let height = crate::explorer_figure::crown_offset(&Default::default())
+            .y
+            .max(crown.y - feet.y);
+        let head = feet + Vec3::Y * height;
+        // Keep the lateral lane of the selected article at thigh height.
+        let low = feet + (grip - toward * grip.dot(toward)).with_y(height * 0.29);
+        let item = feet + grip;
+        if let Some((direction, aperture)) =
+            transfer_frame(eye, head, item, low, lens.aspect_ratio, lens.fov)
+        {
+            forward = direction;
+            if aperture > lens.fov
+                && let Projection::Perspective(lens) = &mut *projection
+            {
+                lens.fov = aperture;
+            }
+        } else {
+            forward = frame_reach(eye, forward, crown, item, lens.fov);
+        }
     }
+    let aimed = Transform::from_translation(eye).looking_to(forward, Vec3::Y);
     camera.rotation = aimed.rotation * Quat::from_rotation_z(roll);
 }
 
@@ -528,6 +609,28 @@ mod tests {
                                 );
                                 if head.angle_between(hand) < 0.8 * fov {
                                     assert!(forward.angle_between(head) < 0.41 * fov);
+                                }
+                                let low = Vec3::new(across, 0.5, 0.);
+                                for aspect in [0.72, 1., 1.6, 2.4] {
+                                    let Some((axis, opened)) =
+                                        transfer_frame(eye, face, grip, low, aspect, fov)
+                                    else {
+                                        continue;
+                                    };
+                                    assert!(axis.is_normalized());
+                                    assert!((fov..=std::f32::consts::FRAC_PI_2).contains(&opened));
+                                    if opened < std::f32::consts::FRAC_PI_2 {
+                                        let view = Transform::from_translation(eye)
+                                            .looking_to(axis, Vec3::Y);
+                                        for point in [grip, face, low] {
+                                            let p = view.rotation.inverse() * (point - eye);
+                                            let half = -p.z * (opened * 0.5).tan();
+                                            assert!(
+                                                p.y.abs().max(p.x.abs() / aspect) < half * 0.881,
+                                                "{point:?} in {view:?} at {aspect}, {opened}"
+                                            );
+                                        }
+                                    }
                                 }
                                 if initial == forward {
                                     unchanged += 1;

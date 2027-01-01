@@ -93,6 +93,7 @@ struct Entry {
     lights: Vec<glass::Mark>,
     drive: Option<Spindle>,
     slide: Option<Slide>,
+    chair: Option<Chair>,
     wall: Option<Split>,
     footprint: [u16; 2],
     vertices: usize,
@@ -179,6 +180,14 @@ pub(in crate::assembly_view) struct Slide {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
+pub(in crate::assembly_view) struct Chair {
+    pub grips: [[i16; 3]; 2],
+    pub pull: i16,
+    #[serde(flatten)]
+    pub split: Split,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
 pub(in crate::assembly_view) struct Split {
     pub vertex: usize,
     pub triangle: usize,
@@ -226,6 +235,7 @@ pub(in crate::assembly_view) struct Template {
     pub lights: Vec<glass::Source>,
     pub drive: Option<Spindle>,
     pub slide: Option<Slide>,
+    pub chair: Option<Chair>,
     pub wall: Option<Split>,
     pub footprint: [u16; 2],
     pub base_radius: f32,
@@ -390,6 +400,31 @@ impl Library {
             {
                 return Err("invalid spindle");
             }
+            let loose = matches!(
+                entry.name,
+                Model::Dining | Model::BreakfastTable | Model::SideChair
+            );
+            if loose != entry.chair.is_some()
+                || entry.chair.is_some_and(|c| {
+                    let sections = if entry.name == Model::SideChair {
+                        c.split.vertex == 0 && c.split.triangle == 0
+                    } else {
+                        c.split.valid(&vertices, &indices)
+                    };
+                    let span = i32::from(c.grips[1][0]) - i32::from(c.grips[0][0]);
+                    !sections
+                        || !(300..=420).contains(&c.pull)
+                        || !(200..=390).contains(&span)
+                        || !matches!(entry.contact, Some(Contact(Purpose::Sit, _, _, _, 2)))
+                        || c.grips.iter().any(|&[x, y, z]| {
+                            !(700..=950).contains(&y)
+                                || x.unsigned_abs() > entry.footprint[0] / 2
+                                || !(1..=i32::from(entry.footprint[1]) / 2).contains(&i32::from(z))
+                        })
+                })
+            {
+                return Err("invalid loose chair");
+            }
             let chilled = matches!(entry.name, Model::Icebox | Model::ColdDrawer);
             if chilled != entry.slide.is_some()
                 || entry.slide.is_some_and(|d| {
@@ -542,6 +577,7 @@ impl Library {
                 controls: entry.controls,
                 drive: entry.drive,
                 slide: entry.slide,
+                chair: entry.chair,
                 picture: entry.picture,
                 contact: entry.contact,
                 sill: entry.sill,
@@ -604,35 +640,52 @@ pub(in crate::assembly_view) fn revision() -> u64 {
 mod tests {
     use super::*;
 
+    fn reject(name: &str, damage: impl FnOnce(&mut serde_json::Value)) -> &'static str {
+        let length = u32::from_le_bytes(ASSET[8..12].try_into().expect("header")) as usize;
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&ASSET[12..12 + length]).expect("manifest");
+        let part = header["models"]
+            .as_array_mut()
+            .expect("models")
+            .iter_mut()
+            .find(|e| e["name"] == name)
+            .expect("model");
+        damage(part);
+        let changed = serde_json::to_vec(&header).expect("changed manifest");
+        let mut bytes = ASSET[..8].to_vec();
+        bytes.extend((changed.len() as u32).to_le_bytes());
+        bytes.extend(changed);
+        bytes.extend(&ASSET[12 + length..]);
+        Library::decode(&bytes)
+            .err()
+            .expect("accepted damaged fitting")
+    }
+
+    #[test]
+    fn broken_chair_partitions_and_unreachable_grips_never_mount() {
+        for key in ["pull", "vertex", "triangle"] {
+            let reason = reject("dining", |m| m["chair"][key] = serde_json::json!(0));
+            assert_eq!(reason, "invalid loose chair");
+        }
+        let reason = reject("side_chair", |m| {
+            m["chair"]["grips"][1][1] = serde_json::json!(0)
+        });
+        assert_eq!(reason, "invalid loose chair");
+    }
+
     #[test]
     fn luminous_surfaces_require_tight_unambiguous_bounds() {
-        let length = u32::from_le_bytes(ASSET[8..12].try_into().expect("header")) as usize;
-        let header: serde_json::Value =
-            serde_json::from_slice(&ASSET[12..12 + length]).expect("manifest");
         for fault in 0..5 {
-            let mut broken = header.clone();
-            let part = broken["models"]
-                .as_array_mut()
-                .expect("models")
-                .iter_mut()
-                .find(|e| e["name"] == "daybed")
-                .expect("daybed");
-            let lights = &mut part["lights"];
-            match fault {
-                0 => *lights = serde_json::json!([]),
-                1 => lights[0][1] = serde_json::json!(i16::MIN),
-                2 => lights[0][0] = serde_json::json!("task"),
-                3 => lights[0][2] = lights[0][5].clone(),
-                _ => *lights = serde_json::json!([lights[0], lights[0]]),
-            }
-            let changed = serde_json::to_vec(&broken).expect("changed manifest");
-            let mut bytes = ASSET[..8].to_vec();
-            bytes.extend((changed.len() as u32).to_le_bytes());
-            bytes.extend(changed);
-            bytes.extend(&ASSET[12 + length..]);
-            let Err(reason) = Library::decode(&bytes) else {
-                panic!("accepted broken light {fault}")
-            };
+            let reason = reject("daybed", |part| {
+                let lights = &mut part["lights"];
+                match fault {
+                    0 => *lights = serde_json::json!([]),
+                    1 => lights[0][1] = serde_json::json!(i16::MIN),
+                    2 => lights[0][0] = serde_json::json!("task"),
+                    3 => lights[0][2] = lights[0][5].clone(),
+                    _ => *lights = serde_json::json!([lights[0], lights[0]]),
+                }
+            });
             assert!(reason.contains("light"), "{reason}");
         }
     }

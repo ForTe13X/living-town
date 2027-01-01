@@ -14,6 +14,10 @@ fn smooth(v: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+pub(super) fn slide(phase: f32) -> f32 {
+    smooth((bedding::seated_phase(phase) - 0.42) / 0.25)
+}
+
 pub(super) fn extension(phase: f32) -> Vec3 {
     let (slide, lift) = travel().carriage(phase);
     Vec3::new(0., lift, slide)
@@ -98,8 +102,8 @@ impl Travel {
     }
 
     fn carriage(&self, t: f32) -> (f32, f32) {
-        let slide = smooth((t - 0.42) / 0.25);
-        let lift = smooth((t - 0.68) / 0.25);
+        let slide = slide(t);
+        let lift = smooth((bedding::seated_phase(t) - 0.68) / 0.25);
         (
             self.parked + (self.extended - self.parked) * slide,
             self.folded + (self.raised - self.folded) * lift,
@@ -165,7 +169,7 @@ impl live::Effect for Trundle {
         activity == AtomicKind::Sleep
     }
     fn sample(&self, user: FixtureUse) -> f32 {
-        bedding::phase(user.total_ticks, user.timing.fraction())
+        bedding::daybed_phase(user.total_ticks, user.timing.fraction())
     }
     fn draw(&self, batch: &mut Batch, _user: FixtureUse, t: f32) {
         self.display(batch, t);

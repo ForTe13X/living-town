@@ -105,7 +105,10 @@ impl From<Fitted> for Mounted {
 
 impl Mounted {
     pub(super) fn emit(&self, batch: &mut Batch, finishes: &Finishes) {
-        if let Some(end) = self.cutoff {
+        if let Some(end) = self
+            .cutoff
+            .or_else(|| self.fit.model.chair.map(|c| c.split))
+        {
             self.fit
                 .emit_section(batch, finishes, 0..end.vertex, 0..end.triangle * 3);
         } else {

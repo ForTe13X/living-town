@@ -57,9 +57,10 @@ def _stitch_pass(fields, indices):
         links[a].add(b)
         links[b].add(a)
     incoming, outgoing = {}, {}
-    boundary = set()
-    for a, b in directed[source[count == 1]]:
-        boundary.add((a, b))
+    boundary = {}
+    for offset in source[count == 1]:
+        a, b = directed[offset]
+        boundary[a, b] = int(offset)
         incoming.setdefault(b, []).append(a)
         outgoing.setdefault(a, []).append(b)
 
@@ -110,14 +111,122 @@ def _stitch_pass(fields, indices):
         )
         used.update({a, b} | links[a] | links[b])
         made += 1
-    return made
+    if made:
+        return None
+    # Use only simple closed boundaries. A slit has two chains that
+    # advance monotonically along the same axis, in opposite directions.
+    following = {
+        a: vs[0] for a, vs in outgoing.items()
+        if len(vs) == 1 and len(incoming.get(a, ())) == 1
+    }
+    return _conform_seams(fields, indices, first, triangles, links, boundary, following)
+
+
+def _conform_seams(fields, indices, first, triangles, links, boundary, following):
+    p = fields["POSITION"]
+    xyz = p[first].astype(np.float64)
+    faces = indices.reshape(-1, 3)
+    samples, replacements = [], {}
+    while following:
+        a = next(iter(following))
+        loop = []
+        while a in following:
+            loop.append(a)
+            a = following.pop(a)
+        # Bound this local repair to small reductions. Large openings
+        # include necks and cuffs even when folded nearly flat.
+        if a != loop[0] or not 3 <= len(loop) <= 8:
+            continue
+        offsets = [boundary[u, v] for u, v in zip(loop, loop[1:] + loop[:1])]
+        splits = _seam_splits(xyz, triangles, links, loop, offsets)
+        if not splits:
+            continue
+        for offset, inside, fractions in splits:
+            index, side = divmod(offset, 3)
+            u, v, w = faces[index, [side, (side + 1) % 3, side - 1]]
+            chain = [u]
+            for c, t in zip(inside, fractions, strict=True):
+                chain.append(len(p) + len(samples))
+                samples.append((u, v, t, first[c]))
+            chain.append(v)
+            replacements[index] = [(x, y, w) for x, y in zip(chain, chain[1:])]
+    if not samples:
+        return fields, indices
+    if len(p) + len(samples) - 1 > np.iinfo(faces.dtype).max:
+        raise ValueError("Panel split exceeds the garment index format")
+    # Match the position and skin of each inserted corner exactly. Keep
+    # the texture coordinates and tangent frame of its own chart.
+    u, v, t, corners = zip(*samples, strict=True)
+    fitted = _edge_samples(
+        fields, np.column_stack((u, v)), np.asarray(t, np.float32)[:, None], list(corners)
+    )
+    result = [tri for i, face in enumerate(faces) for tri in replacements.get(i, (face,))]
+    return fitted, np.asarray(result, dtype=faces.dtype).reshape(-1)
+
+
+def _seam_splits(xyz, triangles, links, loop, offsets):
+    """Conform both sides of a narrow slit or leave the entire opening alone."""
+    points = xyz[loop]
+    distances = np.linalg.norm(points[:, None] - points, axis=2)
+    i, j = np.unravel_index(distances.argmax(), distances.shape)
+    length = distances[i, j]
+    axis = (points[j] - points[i]) / length
+    along = (points - points[i]) @ axis
+    width = np.linalg.norm(points - points[i] - along[:, None] * axis, axis=1)
+    order = np.argsort(along)
+    if width.max() > min(0.009, 0.065 * length) or np.diff(along[order]).min() < 0.002:
+        return None
+    # No new edge may coincide with a diagonal already in the mesh.
+    ring = np.asarray(loop)
+    for a, b in zip(order, order[1:]):
+        if (a - b) % len(loop) not in (1, len(loop) - 1) and ring[b] in links[ring[a]]:
+            return None
+    # Along a slit, each interval between consecutive ranks must be
+    # covered exactly twice. Reject a panel that doubles back.
+    ranks = np.argsort(order)
+    travel = np.diff(np.append(ranks, ranks[0]))
+    if np.abs(travel).sum() != 2 * (len(loop) - 1):
+        return None
+    outer = triangles[np.asarray(offsets) // 3]
+    x, y, z = xyz[outer].transpose(1, 0, 2)
+    normals = np.cross(y - x, z - x)
+    size = np.linalg.norm(normals, axis=1, keepdims=True)
+    if (size < 1e-10).any():
+        return None
+    normals /= size
+    # Do not sew a folded cuff or surfaces facing different ways.
+    if (normals @ normals.T).min() < 0.70:
+        return None
+    splits = []
+    fans = set()
+    for k, delta in enumerate(travel):
+        if abs(delta) == 1:
+            continue
+        step = 1 if delta > 0 else -1
+        interior = order[ranks[k] + step:ranks[k] + delta:step]
+        inside = ring[interior]
+        other = outer[k, offsets[k] % 3 - 1]
+        if other in ring:
+            return None
+        for c in inside:
+            if c in links[other] or (other, c) in fans:
+                return None
+            fans.add((other, c))
+        chain = points[[k, *interior, (k + 1) % len(loop)]]
+        areas = np.cross(np.diff(chain, axis=0), xyz[other] - chain[:-1])
+        if np.any(areas @ normals[k] <= 0.7 * np.linalg.norm(areas, axis=1)):
+            return None
+        fractions = (along[interior] - along[k]) / (along[(k + 1) % len(loop)] - along[k])
+        splits.append((offsets[k], inside, fractions))
+    return splits
 
 
 def stitch_panels(fields, indices):
-    """Zip narrow cracks left between panels after mesh reduction."""
+    """Zip narrow cracks, then match unequal edges after mesh reduction."""
     for _ in range(32):
-        if not _stitch_pass(fields, indices):
-            return
+        result = _stitch_pass(fields, indices)
+        if result is not None:
+            return result
     raise ValueError("Garment seam repair did not converge")
 
 
@@ -184,20 +293,25 @@ def _unit(vectors, fallback):
     return np.divide(vectors, norm, out=fallback.copy(), where=norm > 1e-6)
 
 
-def _midpoints(fields, edges):
+def _edge_samples(fields, edges, fraction=0.5, corners=None):
     i, j = edges.T
     new = {}
     for key, values in fields.items():
         if key not in ("JOINTS_0", "WEIGHTS_0"):
-            v = (values[i].astype(np.float32) + values[j]) * 0.5
+            v = values[i].astype(np.float32) * (1. - fraction) + values[j] * fraction
             new[key] = np.rint(v).astype(values.dtype) if values.dtype.kind == "u" else v
     n = new["NORMAL"] = _unit(new["NORMAL"], fields["NORMAL"][i])
-    t = new["TANGENT"][:, :3]
-    t -= (t * n).sum(axis=1, keepdims=True) * n
-    t[:] = _unit(t, fields["TANGENT"][i, :3])
-    new["TANGENT"][:, 3] = fields["TANGENT"][i, 3]
-    joints, weights = (fields[name][edges].reshape(-1, 8) for name in ("JOINTS_0", "WEIGHTS_0"))
-    new["JOINTS_0"], new["WEIGHTS_0"] = normalize_skin_weights(joints, weights * 0.5)
+    if "TANGENT" in fields:
+        t = new["TANGENT"][:, :3]
+        t -= (t * n).sum(axis=1, keepdims=True) * n
+        t[:] = _unit(t, fields["TANGENT"][i, :3])
+        new["TANGENT"][:, 3] = fields["TANGENT"][i, 3]
+    if corners is None:
+        joints, weights = (fields[name][edges].reshape(-1, 8) for name in ("JOINTS_0", "WEIGHTS_0"))
+        new["JOINTS_0"], new["WEIGHTS_0"] = normalize_skin_weights(joints, weights * 0.5)
+    else:
+        for key in ("POSITION", "JOINTS_0", "WEIGHTS_0"):
+            new[key] = fields[key][corners]
     return {k: np.concatenate((a, new[k])) for k, a in fields.items()}
 
 
@@ -218,5 +332,5 @@ def refine_shoulders(fields, indices, arms, limit=0.018):
         mid = np.full(len(edges), -1, dtype=np.int64)
         mid[cut] = len(p) + np.arange(np.count_nonzero(cut))
         indices = _triangles(faces, mid[inverse].reshape(-1, 3), p)
-        fields = _midpoints(fields, edges[cut])
+        fields = _edge_samples(fields, edges[cut])
     raise ValueError("Shoulder edge refinement did not converge")

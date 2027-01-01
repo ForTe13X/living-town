@@ -34,13 +34,6 @@ pub(crate) struct Shoulders {
     pub roll: f32,
 }
 impl Shoulders {
-    pub fn at(progress: f32, w: f32, sprint: f32) -> Self {
-        let phase = progress * std::f32::consts::TAU;
-        Self {
-            yaw: (phase + 0.175 - sprint * 0.53).cos() * (0.078 + 0.024 * sprint) * w,
-            roll: -(phase - 0.24).sin() * (0.019 + 0.008 * sprint) * w,
-        }
-    }
     pub fn head_yaw(self) -> f32 {
         -0.78 * self.yaw
     }
@@ -61,78 +54,105 @@ pub(crate) fn turn_step(error: f32, dt: f32, speed: f32, decay: f32) -> f32 {
 /// Keep the feet distance-driven. At a shuffle the hands and shoulders
 /// stay quiet, even after there has been enough travel for a full step.
 /// Callers already have a filtered speed, including the stop response.
-pub(crate) fn swing_weight(blend: f32, speed_mps: f32) -> f32 {
+fn swing_weight(blend: f32, speed_mps: f32) -> f32 {
     let pace = (speed_mps / 1.48).clamp(0., 1.);
     blend.min(0.5 * pace * (3. - pace * pace))
 }
 
-/// An empty hand trails the upper arm. Use one continuous pendulum
-/// from standing through sprinting. Positive character X is left.
-pub(crate) fn free_arm(
+/// A single upper body phase shared by the player and residents.
+/// A change of heading can carry the arms even during a standing pivot.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SwingCycle {
     progress: f32,
     w: f32,
     sprint: f32,
-    right: bool,
-    hip_half_width: f32,
-) -> Swing {
-    let side = if right { -1.0 } else { 1.0 };
+    lag: f32,
+    crossing: f32,
+}
+impl SwingCycle {
+    pub fn shoulders(self) -> Shoulders {
+        let phase = self.progress * std::f32::consts::TAU;
+        Shoulders {
+            yaw: (phase + 0.175 - self.sprint * 0.53).cos()
+                * (0.078 + 0.024 * self.sprint)
+                * self.w
+                - self.lag,
+            roll: -(phase - 0.24).sin() * (0.019 + 0.008 * self.sprint) * self.w,
+        }
+    }
+    /// An empty hand trails the upper arm. Use one continuous pendulum
+    /// from standing through sprinting. Positive character X is left.
+    pub fn free_arm(self, right: bool, hip_half_width: f32) -> Swing {
+        let Self {
+            progress,
+            w,
+            sprint,
+            lag,
+            crossing,
+        } = self;
+        let side = if right { -1.0 } else { 1.0 };
 
-    let run = sprint * w;
-    let phase = std::f32::consts::TAU * (progress - 0.085 * run);
-    let walk = w - run;
-    let wave = -side * (phase - 0.06).cos();
-    let follow = -side * (phase - 0.51).cos();
-    let trail = -side * phase.sin();
-    let pitch = -0.055 - 0.126 * walk - 0.293 * run + wave * (0.306 * walk + 0.64 * run);
-    // Pick up the forearm as the hand passes the hip. Let it uncurl
-    // gradually during the return instead of moving as one straight rod.
-    let bend = 0.27
-        + 0.181 * walk
-        + 0.792 * run
-        + (0.156 * walk + 0.232 * run) * follow
-        + 0.049 * walk * (2. * phase - 0.4).sin();
-    // Let the wrist pass the front of the garment before reaching across
-    // the body. At the back of the swing the forearm still points forward
-    // during a run, so its angle alone cannot tell when to turn inwards.
-    let fore = pitch + bend;
-    let reach = 0.25 * pitch.sin() + 0.242 * fore.sin();
-    let weight = ((reach - 0.12) / 0.14).clamp(0., 1.);
-    let cross = weight * weight * (3. - 2. * weight);
+        let run = sprint * w;
+        let phase = std::f32::consts::TAU * (progress - 0.085 * run);
+        let walk = w - run;
+        let wave = -side * (phase - 0.06).cos();
+        let follow = -side * (phase - 0.51).cos();
+        let trail = -side * phase.sin();
+        let pitch = -0.055 - 0.126 * walk - 0.293 * run + wave * (0.306 * walk + 0.64 * run);
+        // Pick up the forearm as the hand passes the hip. Let it uncurl
+        // gradually during the return instead of moving as one straight rod.
+        let bend = 0.27
+            + 0.181 * walk
+            + 0.792 * run
+            + (0.156 * walk + 0.232 * run) * follow
+            + 0.049 * walk * (2. * phase - 0.4).sin();
+        // Let the wrist pass the front of the garment before reaching across
+        // the body. At the back of the swing the forearm still points forward
+        // during a run, so its angle alone cannot tell when to turn inwards.
+        let fore = pitch + bend;
+        let reach = 0.25 * pitch.sin() + 0.242 * fore.sin();
+        let weight = ((reach - 0.12) / 0.14).clamp(0., 1.);
+        let cross = weight * weight * (3. - 2. * weight);
 
-    // An extra centimetre at the hip goes mostly into the forearm's
-    // carrying angle. Preserve the shoulder line and counter the inward
-    // cant already sculpted into the wrist and relaxed fingertips.
-    let width = (hip_half_width + 0.005).clamp(0.200, 0.280) - 0.250;
-    let upper = Vec3::new(
-        side * (0.120 + width * 0.65 + 0.040 * w + 0.012 * walk * (1. + wave)),
-        -pitch.cos(),
-        pitch.sin(),
-    );
-    let carry = 0.244 + width * 1.90 - 0.017 * w + 0.055 * run;
-    let lower = Vec3::new(
-        side * (carry - cross * (0.202 + 0.163 * run)),
-        -fore.cos(),
-        fore.sin(),
-    );
-    Swing {
-        upper: upper.normalize(),
-        lower: lower.normalize(),
-        lift: w * (0.046 * wave + 0.027 * trail),
-        roll: side * (0.13 + 0.067 * walk + 0.14 * follow * w + 0.13 * run + 0.048 * walk * trail),
-        // The wrist falls slightly toward the little finger. The fingers
-        // continue travelling after the elbow reverses at each extreme.
-        deviation: walk * (-0.092 - 0.018 * wave + 0.115 * trail)
-            + run * (-0.058 * wave + 0.063 * trail),
-        // Let the palm open slightly as it swings behind, then gather
-        // as the fingers travel forward. A small wrist extension keeps
-        // the returning pads clear of the thigh without flaring the elbow.
-        wrist: -0.186
-            + 0.01 * walk
-            + 0.045 * wave * w
-            + (0.06 + 0.03 * run) * cross
-            + 0.042 * walk * trail,
-        curl: 0.465 + 0.039 * follow * w + 0.033 * trail * walk + 0.076 * run,
-        gather: 1.94 + 0.04 * follow * w - 0.08 * run,
+        // An extra centimetre at the hip goes mostly into the forearm's
+        // carrying angle. Preserve the shoulder line and counter the inward
+        // cant already sculpted into the wrist and relaxed fingertips.
+        let width = (hip_half_width + 0.005).clamp(0.200, 0.280) - 0.250;
+        // Open the elbow as the belt turns under the chest. On a
+        // cross-step give the outside knee a little more space.
+        let room = 0.105 * lag.abs() + 0.10 * (side * crossing).max(0.);
+        let upper = Vec3::new(
+            side * (0.120 + width * 0.65 + 0.040 * w + 0.012 * walk * (1. + wave) + room),
+            -pitch.cos(),
+            pitch.sin(),
+        );
+        let carry = 0.244 + width * 1.90 - 0.017 * w + 0.055 * run + room;
+        let lower = Vec3::new(
+            side * (carry - cross * (0.202 + 0.163 * run)),
+            -fore.cos(),
+            fore.sin(),
+        );
+        Swing {
+            upper: upper.normalize(),
+            lower: lower.normalize(),
+            lift: w * (0.046 * wave + 0.027 * trail),
+            roll: side
+                * (0.13 + 0.067 * walk + 0.14 * follow * w + 0.13 * run + 0.048 * walk * trail),
+            // The wrist falls slightly toward the little finger. The fingers
+            // continue travelling after the elbow reverses at each extreme.
+            deviation: walk * (-0.092 - 0.018 * wave + 0.115 * trail)
+                + run * (-0.058 * wave + 0.063 * trail),
+            // Let the palm open slightly as it swings behind, then gather
+            // as the fingers travel forward. A small wrist extension keeps
+            // the returning pads clear of the thigh without flaring the elbow.
+            wrist: -0.186
+                + 0.01 * walk
+                + 0.045 * wave * w
+                + (0.06 + 0.03 * run) * cross
+                + 0.042 * walk * trail,
+            curl: 0.465 + 0.039 * follow * w + 0.033 * trail * walk + 0.076 * run,
+            gather: 1.94 + 0.04 * follow * w - 0.08 * run,
+        }
     }
 }
 
@@ -283,12 +303,19 @@ impl Rocker {
         0.012 * x * x * (3. - 2. * x)
     }
 
-    /// The signed heel pivot in the walking frame, used at first contact.
-    pub fn heel(step: Vec3, slope: f32) -> Vec3 {
-        step + Quat::from_rotation_x(-slope.clamp(-0.34, 0.34)) * Vec3::Z * Self::HEEL
+    /// The point touching the floor at a heel strike or planted turn.
+    pub fn contact(heel: bool, slope: f32) -> Vec3 {
+        let pin = if heel { Self::HEEL } else { Self::BALL };
+        Quat::from_rotation_x(-slope.clamp(-0.34, 0.34)) * Vec3::Z * pin
     }
 
     const HEEL: f32 = -0.054;
+    const ANKLE: Vec3 = Vec3::new(0., ANKLE_Y, 0.009_663);
+
+    /// Bind offsets for tracking the same two points through heel rise.
+    pub(crate) fn contact_marks() -> [Vec3; 2] {
+        [Self::HEEL, Self::BALL].map(|z| Vec3::Z * z - Self::ANKLE)
+    }
     const BALL: f32 = 0.143;
 
     fn pivot(phase: f32, run: f32) -> f32 {
@@ -301,10 +328,9 @@ impl Rocker {
 
     fn ankle_target(self, i: usize, step: Vec3) -> Vec3 {
         let pivot = Self::pivot_point(self.roll[i]);
-        let ankle = Vec3::new(0., ANKLE_Y, 0.009_663);
         step + Quat::from_rotation_y(self.yaw[i])
             * (Quat::from_rotation_x(-self.slope[i]) * pivot
-                + Quat::from_rotation_x(-self.angles()[i]) * (ankle - pivot))
+                + Quat::from_rotation_x(-self.angles()[i]) * (Self::ANKLE - pivot))
     }
 }
 

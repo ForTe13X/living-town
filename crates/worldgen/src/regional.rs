@@ -5801,16 +5801,18 @@ impl RegionalWorld {
                 .is_some_and(|joins| joins.covers(point))
     }
 
-    fn compose(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
-        let elevation = sample.elevation_m.min(255) as u8;
-        if self.features.megaprojects
-            && lot.is_none()
+    fn bridge_deck_at(&self, point: Point) -> bool {
+        self.features.megaprojects
             && self
                 .megaprojects
                 .in_chunk(point.chunk())
                 .into_iter()
                 .any(|mp| mp.covers_bridge_deck(point))
-        {
+    }
+
+    fn compose(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
+        let elevation = sample.elevation_m.min(255) as u8;
+        if lot.is_none() && self.bridge_deck_at(point) {
             return Tile {
                 terrain: Terrain::Bridge,
                 elevation,

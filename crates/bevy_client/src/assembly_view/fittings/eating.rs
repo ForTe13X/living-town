@@ -34,7 +34,8 @@ impl Bite {
     fn at(time: f32, duration: f32) -> Self {
         // Get seated, then serve between one and five mouthfuls. A clock
         // jump, pause or reload evaluates the same point on the same arc.
-        let edge = (duration * 0.20).min(0.61);
+        let edge = dining::SeatTransfer::meal_edge(duration);
+        let transfer = (time.min(duration - time) / edge.max(f32::EPSILON)).clamp(0., 1.);
         let working = (duration - edge * 2.).max(f32::EPSILON);
         let count = (working / 1.44).round().clamp(1., 5.);
         let course = ((time - edge) / working).clamp(0., 1.) * count;
@@ -43,7 +44,10 @@ impl Bite {
         Self {
             jaw: 0.49 * ease((phase - 0.36) / 0.11) * ease((0.62 - phase) / 0.075),
             lift: ease((phase - 0.18) / 0.29) * ease((0.94 - phase) / 0.32),
-            reach: ease(time.min(duration - time) / edge.max(f32::EPSILON)),
+            // Let go of the chair and settle before taking the spoon.
+            reach: ease(
+                (transfer - dining::SeatTransfer::SLIDE) / (1. - dining::SeatTransfer::SLIDE),
+            ),
             remaining: (count - finished) / count,
             loaded: (0.22..0.56).contains(&phase),
         }

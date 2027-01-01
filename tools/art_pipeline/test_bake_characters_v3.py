@@ -167,6 +167,66 @@ class CharactersV3BakerAndGatesTest(unittest.TestCase):
             a, b, c = data.reshape(-1, 3, 3).transpose(1, 0, 2)
             self.assertTrue(np.all(np.cross(b - a, c - a)[:, 2] > 0))
 
+    def test_reduced_panel_keeps_the_moving_corners_of_its_other_chart(self):
+        # One face on top meets three below. The boundary bends twice.
+        # Keep both corners attached to the same bones on both charts.
+        p = np.array([
+            [0, 0, 0], [200, 0, 0], [100, 40, 0], [130, -2, 0],
+            [70, -1, 0], [100, -40, 0], [-40, 0, 0], [240, 0, 0],
+        ], np.float32) * 0.001
+        faces = np.array([
+            [0, 1, 2], [1, 3, 5], [3, 4, 5], [4, 0, 5],
+            [0, 2, 6], [0, 6, 5], [1, 5, 7], [1, 7, 2],
+        ], np.uint16).ravel()
+        fields = {
+            "POSITION": p, "NORMAL": np.tile([0., 0., 1.], (len(p), 1)),
+            "TEXCOORD_0": np.tile(np.arange(len(p), dtype=np.float32)[:, None], (1, 2)),
+            "JOINTS_0": np.tile(np.arange(len(p), dtype=np.uint8)[:, None], (1, 4)),
+            "WEIGHTS_0": np.tile([1., 0., 0., 0.], (len(p), 1)),
+        }
+        # An open hem, a wide cutout and a folded layer stay separate.
+        for indices, vertex, y in [(faces[:-3], 3, p[3, 1]), (faces, 3, -0.025), (faces, 5, 0.04)]:
+            source = p.copy()
+            source[vertex, 1] = y
+            kept, same = stitch_panels(dict(fields, POSITION=source), indices)
+            np.testing.assert_array_equal(kept["POSITION"], source)
+            np.testing.assert_array_equal(same, indices)
+
+        sewn, indices = stitch_panels(fields, faces)
+        self.assertEqual(indices.size, faces.size + 6)
+        for key in ("POSITION", "JOINTS_0", "WEIGHTS_0"):
+            np.testing.assert_array_equal(sewn[key][-2:], fields[key][[4, 3]])
+        np.testing.assert_allclose(sewn["TEXCOORD_0"][-2:, 0], [0.35, 0.65], atol=1e-6)
+        a, b, c = sewn["POSITION"][indices.reshape(-1, 3)].transpose(1, 0, 2)
+        self.assertTrue(np.all(np.cross(b - a, c - a)[:, 2] > 0))
+        again, same = stitch_panels(sewn, indices)
+        np.testing.assert_array_equal(same, indices)
+        for key in sewn:
+            np.testing.assert_array_equal(again[key], sewn[key])
+
+    def test_scalp_rays_keep_outer_layer_edge_weights_and_moving_origins(self):
+        # An inner surface, two coincident outer charts with different
+        # weights, and a patch behind the head. Keep the first outer hit.
+        face = np.array([[0., 0., 2.], [1., 0., 2.], [0., 1., 2.]])
+        skin = np.array([face / 2, face, face, -face])
+        field = np.zeros((4, 3, 2))
+        field[1] = face[:, :2]
+        rays = np.array([[0., 0., 1.], [0.25, 0.75, 2.], [0.2, 0.05, 1.]])
+        eye = np.zeros_like(rays)
+        np.testing.assert_array_equal(_outer_radius(skin, eye, rays), [2., 1., 2.])
+        np.testing.assert_allclose(_outer_radius(skin, eye, rays, field=field),
+                                   [[0., 0.], [0.25, 0.75], [0.4, 0.1]])
+        eye[0, 1] = 0.5
+        eye[2, 2] = 0.5
+        np.testing.assert_allclose(_outer_radius(skin, eye, rays, field=field),
+                                   [[0., 0.5], [0.25, 0.75], [0.3, 0.075]])
+        rays[0] = [1., 0., 0.]
+        self.assertEqual(_outer_radius(skin, eye, rays, closed=False)[0], 0.)
+        with self.assertRaisesRegex(ValueError, "Open head"):
+            _outer_radius(skin, eye, rays)
+        with self.assertRaisesRegex(ValueError, "Missing surface"):
+            _outer_radius(skin, eye, rays, field=field)
+
     def test_hair_bases_cover_the_actual_crown_after_decimation(self) -> None:
         directory = REPO_ROOT / "assets" / "kits" / "characters"
         for lod, tag in enumerate(("sculpt", "lod1")):

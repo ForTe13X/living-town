@@ -1,5 +1,5 @@
 //! Garment landmarks follow the sewn panel. UV0 stays at textile scale
-//! for normals, roughness and occlusion. UV1 carries the whole front in
+//! for normals, roughness and occlusion. UV1 carries both garment faces in
 //! metres, so a zipper has the same size on both rigs and moves with
 //! the cloth. All colours and builds share the same mip chains.
 use super::{
@@ -12,43 +12,60 @@ use bevy::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Front {
+pub(crate) enum Panel {
     Weather,
     Shirt,
     Lapel,
     Henley,
     Scrubs,
     FieldBoot,
+    Slacks,
+    Work,
 }
 
 #[derive(Clone)]
-pub(crate) struct Panels([Handle<Image>; 6]);
+pub(crate) struct Panels([Handle<Image>; 8]);
 
 impl Panels {
     pub fn load(images: &mut Assets<Image>) -> Self {
-        use Front::*;
-        Self([Weather, Shirt, Lapel, Henley, Scrubs, FieldBoot].map(|p| images.add(p.texture())))
+        use Panel::*;
+        Self(
+            [
+                Weather, Shirt, Lapel, Henley, Scrubs, FieldBoot, Slacks, Work,
+            ]
+            .map(|p| images.add(p.texture())),
+        )
     }
 
-    pub fn dress(&self, panel: Front, material: &mut StandardMaterial) {
+    pub fn dress(&self, panel: Panel, material: &mut StandardMaterial) {
         material.base_color_texture = Some(self.0[panel as usize].clone());
         material.base_color_channel = UvChannel::Uv1;
     }
 }
 
-// Distances in metres, in the original A-pose. Route the arms to
-// blank selvedge. Back triangles crossing the centre line must also
-// land outside the drawing or they would carry a second closure.
-fn coordinate([x, y, z]: [f32; 3]) -> Vec2 {
-    let along = (x.abs() + 2. * (0.056 - z).max(0.)).min(0.196) * x.signum();
-    Vec2::new(
-        0.5 + along / 0.4,
-        if z < 0. {
-            0.005
-        } else {
-            (y - 0.50).clamp(0.005, 0.995)
-        },
-    )
+/// Around each hip the belt runs from the middle of the back to
+/// the buckle. Fold on the two centre lines and keep height continuous,
+/// even when a coarse triangle spans the entire side seam.
+fn coordinate([x, y, z]: [f32; 3], panel: Panel) -> Vec2 {
+    if matches!(panel, Panel::Work | Panel::Slacks) {
+        // Rest waist is an ellipse centred 18 mm ahead of the rig axis.
+        let angle = (z - 0.018).atan2(0.75 * x.abs());
+        return Vec2::new(
+            0.5 + angle / std::f32::consts::PI,
+            ((y - 0.76) / 0.32).clamp(0., 1.),
+        );
+    }
+    // A jacket changes panels at the sides. Move the seam into the
+    // blank outer margins so sleeve triangles cannot pull a zip across it.
+    let along = (x.abs() + 2. * (0.064 - z.abs()).max(0.)).min(0.196) * x.signum();
+    let v = if z < 0. {
+        (y - 1.20).clamp(0.005, 0.295)
+    } else if matches!(panel, Panel::Lapel | Panel::Weather) {
+        0.3 + 0.7 * (y - 0.50).clamp(0.005, 0.995)
+    } else {
+        (y - 0.50).clamp(0.305, 0.995)
+    };
+    Vec2::new(0.5 + along / 0.4, v)
 }
 
 // The shin moves towards the centreline with height. Put the heel and
@@ -121,26 +138,126 @@ fn patch(x: f32, y: f32, flap: bool) -> f32 {
     tone
 }
 
-impl Front {
+// Topstitch sits on the raised edge of a turned seam. The shadow
+// underneath is broader, so the fold survives the first two mip levels.
+fn fell(d: f32) -> f32 {
+    1. - 0.29 * stripe(d, 0.0027) + 0.105 * stripe(d - 0.005, 0.0026)
+        - 0.11 * stripe(d - 0.009, 0.0018)
+        - 0.07 * stripe(d + 0.005, 0.006)
+}
+
+fn back(panel: Panel, x: f32, y: f32) -> f32 {
+    let a = x.abs();
+    // The collar stand sits around the base of the neck. Its shadow
+    // falls on the upper edge of the facing.
+    let neck = y - 1.424 - (a * 1.35).powi(2);
+    let mut tone =
+        1. + fade(a - 0.096, 0.035) * (fell(neck) - 1. - 0.095 * stripe(neck - 0.014, 0.014));
+    match panel {
+        Panel::Shirt | Panel::Weather => {
+            let shell = panel == Panel::Weather;
+            let join = if shell {
+                y - 1.333 + 0.22 * a
+            } else {
+                y - 1.313 - 0.14 * a
+            };
+            tone *= fell(join);
+            if shell {
+                tone *= 1. - 0.15 * stripe(join + 0.014, 0.009);
+            } else {
+                // Box pleat opens below the yoke. Hand tacks stop the
+                // two folds from extending into the shoulder facing.
+                let dart = a - 0.019 + join * 0.055;
+                let pressed = fade(join + 0.004, 0.012);
+                tone *= 1.
+                    + pressed
+                        * (-0.26 * stripe(dart, 0.003) - 0.11 * stripe(dart - 0.006, 0.008)
+                            + 0.10 * stripe(dart + 0.005, 0.004));
+                tone *= 1. - 0.28 * stripe(join + 0.012, 0.002) * stripe(dart, 0.007);
+            }
+        }
+        Panel::Lapel => {
+            tone *= 1. - 0.16 * stripe(x, 0.0025) + 0.067 * stripe(x - 0.004, 0.003);
+            tone *= 1. - 0.12 * stripe(neck + 0.027, 0.004) * fade(a - 0.090, 0.031);
+        }
+        Panel::Henley | Panel::Scrubs => {
+            tone *= 1. - 0.21 * stripe(neck + 0.013, 0.0035) * fade(a - 0.102, 0.04);
+        }
+        _ => {}
+    }
+    1. + (tone - 1.) * fade(a - 0.131, 0.050) * fade(1.229 - y, 0.040) * fade(y - 1.477, 0.026)
+}
+
+// A belt sits in the waistband under the shirt hem. Work trousers have
+// folded patch pockets. Slacks get a narrower welt and a single button.
+fn trousers(x: f32, v: f32, work: bool) -> f32 {
+    let y = 0.76 + v * 0.32;
+    let back = x < 0.;
+    let a = (0.20 - x.abs()) * 1.10;
+    let waist = y - 0.985 + 0.007 * (a / 0.22).powi(2);
+    let mut tone = fell(waist + 0.013) * fell(0.024 - waist);
+    let belt = (waist - 0.004).abs() - 0.015;
+    tone *= 1. - 0.34 * fade(belt, 0.005) + 0.12 * stripe(belt + 0.004, 0.002);
+    let tab = if back {
+        (a - 0.133).abs().min(a)
+    } else {
+        (a - 0.094).abs()
+    };
+    let loop_edge = panel(tab, waist - 0.005, 0.009, 0.026);
+    tone *=
+        1. + 0.43 * fade(loop_edge, 0.005) * fade(belt, 0.005) - 0.22 * stripe(loop_edge, 0.0028);
+    let side = x.abs() * 1.10;
+    tone *= 1. + (fell(side - 0.005) - 1.) * fade(waist + 0.023, 0.012);
+    if back {
+        let u = a - 0.094;
+        let d = y - 0.888 + 0.12 * u;
+        if work {
+            let bottom = -d - 0.065 + 0.36 * u.abs();
+            let shape = bottom.max(u.abs() - 0.051).max(d - 0.057);
+            tone *= 1.
+                - 0.25 * stripe(shape, 0.0028)
+                - 0.105 * stripe(shape + 0.007, 0.0019)
+                - 0.056 * fade(shape + 0.004, 0.007)
+                + 0.093 * stripe(shape + 0.004, 0.0024);
+            tone *= welt(d - 0.056, u, 0.052);
+            tone *= 1. + (fell(y - 0.949 - 0.10 * a) - 1.) * fade(a - 0.174, 0.030);
+        } else {
+            tone *= welt(d - 0.041, u, 0.057) * snap(u, d - 0.024);
+        }
+    } else {
+        let buckle = panel(a, waist - 0.004, 0.027, 0.017);
+        tone *= 1. - 0.23 * fade(buckle, 0.004) + 0.49 * stripe(buckle, 0.0037);
+        tone *= welt(
+            0.82 * (a - 0.119) - 0.57 * (y - 0.907),
+            0.82 * (y - 0.907) + 0.57 * (a - 0.119),
+            0.063,
+        );
+        let fly = (a - 0.012).abs().max(y - 0.969).max(0.852 - y);
+        tone *= 1. - 0.21 * stripe(fly, 0.0025);
+    }
+    1. + (tone - 1.) * fade(0.823 - y, 0.033) * fade(y - 1.035, 0.020)
+}
+
+impl Panel {
     pub fn for_slot(index: usize) -> Option<Self> {
         Some(match index {
             2 | 3 | 11 | 27 => Self::Shirt,
             7 | 9 => Self::Henley,
             8 => Self::Scrubs,
+            12 | 15 | 19 => Self::Slacks,
+            14 | 17 | 18 | 20 | 23 => Self::Work,
             24 | 25 | 26 | 28 | 29 | 32 | 35 => Self::Lapel,
             30 | 31 | 33 => Self::Weather,
             88 | 99 => Self::FieldBoot,
             _ => return None,
         })
     }
-    pub fn bind(self, index: usize, raw: &Mesh, cloth: &mut Mesh) {
-        let Some(VertexAttributeValues::Float32x3(rest)) = raw.attribute(Mesh::ATTRIBUTE_POSITION)
+    pub fn bind(self, index: usize, cloth: &mut Mesh) {
+        let Some(VertexAttributeValues::Float32x3(rest)) =
+            cloth.attribute(Mesh::ATTRIBUTE_POSITION)
         else {
             return;
         };
-        if rest.len() != cloth.count_vertices() {
-            return;
-        }
         if self == Self::FieldBoot {
             let uv: Vec<_> = rest.iter().map(|&p| boot(p).to_array()).collect();
             cloth.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv);
@@ -150,12 +267,19 @@ impl Front {
         let repeat = fabric_weave_for_garment_slot(index).repetitions();
         let uv: Vec<_> = rest
             .iter()
-            .map(|&p| (coordinate(p) / repeat).to_array())
+            .map(|&p| (coordinate(p, self) / repeat).to_array())
             .collect();
         cloth.insert_attribute(Mesh::ATTRIBUTE_UV_1, uv);
+    }
+
+    pub fn tint(self, index: usize, raw: &Mesh, cloth: &mut Mesh) {
         if self != Self::Weather {
             return;
         }
+        let Some(VertexAttributeValues::Float32x3(rest)) = raw.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            return;
+        };
         if let Some(VertexAttributeValues::Float32x4(colors)) =
             cloth.attribute_mut(Mesh::ATTRIBUTE_COLOR)
         {
@@ -173,11 +297,18 @@ impl Front {
         }
     }
 
-    fn pigment(self, x: f32, y: f32) -> f32 {
+    fn pigment(self, x: f32, v: f32) -> f32 {
+        let y = if matches!(self, Self::Lapel | Self::Weather) {
+            0.50 + (v - 0.3) / 0.7
+        } else {
+            0.50 + v
+        };
         let ax = x.abs();
         let mut cloth = 1.;
         match self {
-            Self::FieldBoot => return laces(x * 0.45, (y - 0.50) * 0.48 - 0.04),
+            Self::FieldBoot => return laces(x * 0.45, v * 0.48 - 0.04),
+            Self::Work | Self::Slacks => return trousers(x, v, self == Self::Work),
+            _ if v < 0.3 => return back(self, x, 1.20 + v),
             Self::Weather => {
                 // Storm flap, zipper tape, teeth and stitched edges.
                 cloth *= 1.
@@ -241,11 +372,11 @@ impl Front {
         let n = super::CHARACTER_PROCEDURAL_PBR_RES;
         let mut data = Vec::with_capacity((n * n * 4) as usize);
         for j in 0..n {
-            let y = 0.50 + (j as f32 + 0.5) / n as f32;
+            let v = (j as f32 + 0.5) / n as f32;
             for i in 0..n {
                 let x = 0.40 * ((i as f32 + 0.5) / n as f32 - 0.5);
                 let grain = tex_hash_2d(i as i32, j as i32, n as i32, n as i32, 77);
-                let tone = self.pigment(x, y) * (0.863 + 0.046 * grain);
+                let tone = self.pigment(x, v) * (0.863 + 0.046 * grain);
                 let channel = (tone.clamp(0.12, 1.) * 255.).round() as u8;
                 data.extend([channel, channel, channel, 255]);
             }

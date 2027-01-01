@@ -298,10 +298,12 @@ pub(crate) fn spatial_pan_gains(
     let gr = att * (0.5 * (1.0 + pan)).sqrt();
     (pan, att, gl, gr)
 }
+mod bedding;
 mod foley;
 mod kitchen;
 mod water;
-pub use foley::{Ambience, Surface};
+pub use bedding::Bedding;
+pub use foley::{Ambience, ShelfObject, Surface};
 pub use kitchen::Kitchen;
 pub use water::Wash;
 
@@ -310,7 +312,12 @@ pub enum Cue {
     Step {
         surface: Surface,
         right: bool,
-        second: bool,
+        take: u8,
+    },
+    Scuff {
+        surface: Surface,
+        heel: bool,
+        alternate: bool,
     },
     BallBounce,
     Open,
@@ -346,6 +353,10 @@ pub enum Cue {
     Stoneware,
     ShelfToBag,
     ShelfHandling,
+    Handle {
+        object: ShelfObject,
+        setting_down: bool,
+    },
     LaundryDrive {
         dry: bool,
     },
@@ -375,6 +386,7 @@ pub enum Cue {
     MugSip,
     BrushTeeth,
     Wash(Wash),
+    Bedding(Bedding),
     Kitchen(Kitchen),
     ToiletFlush,
     ClothRustle,
@@ -402,10 +414,10 @@ pub enum Cue {
     FoliagePetalRustle,
 }
 
-impl Cue {
-    pub(crate) fn explorer_step(world: &Sandbox, alternate: bool) -> Self {
+impl Surface {
+    pub(crate) fn under(world: &Sandbox) -> Self {
         if let Some(floor) = crate::assembly_view::non_grid::town_floor_surface(world) {
-            return Surface::town(floor).step(alternate);
+            return Self::town(floor);
         }
         Surface::at(
             world.tile(world.player()).terrain,
@@ -435,7 +447,12 @@ impl Cue {
                     }
                 }),
         )
-        .step(alternate)
+    }
+}
+
+impl Cue {
+    pub(crate) fn explorer_step(world: &Sandbox, alternate: bool) -> Self {
+        Surface::under(world).step(alternate)
     }
 
     pub(crate) fn samples(self) -> &'static [i16] {
@@ -443,7 +460,7 @@ impl Cue {
     }
 }
 
-const ALL: [Cue; 62] = [
+const ALL: [Cue; 56] = [
     Cue::BallBounce,
     Cue::Open,
     Cue::Close,
@@ -472,8 +489,6 @@ const ALL: [Cue; 62] = [
     Cue::ClayBoard,
     Cue::KilnDoor,
     Cue::Stoneware,
-    Cue::ShelfToBag,
-    Cue::ShelfHandling,
     Cue::LaundryDrive { dry: false },
     Cue::LaundryDrive { dry: true },
     Cue::LibraryPress,
@@ -481,7 +496,6 @@ const ALL: [Cue; 62] = [
     Cue::ConstructionDrive { mixer: false },
     Cue::ConstructionDrive { mixer: true },
     Cue::WoodShelf,
-    Cue::BagRustle,
     Cue::LiftPlanter,
     Cue::SetPlanter,
     Cue::Curtain { closing: false },
@@ -495,11 +509,8 @@ const ALL: [Cue; 62] = [
     Cue::MugSip,
     Cue::BrushTeeth,
     Cue::ToiletFlush,
-    Cue::ClothRustle,
-    Cue::PageTurn,
     Cue::HandheldBlip,
     Cue::BottleFizzPour,
-    Cue::PaperUnwrapCrunch,
     Cue::SoapLatherBubbles,
     Cue::MedicineReliefChime,
     Cue::UmbrellaOpenSnap,
@@ -518,8 +529,11 @@ const DRY_ONLY_EXTRAS: [Cue; 4] = [
 fn cues() -> impl Iterator<Item = Cue> {
     ALL.into_iter()
         .chain(foley::steps())
+        .chain(foley::scuffs())
+        .chain(foley::handling())
         .chain(Wash::ALL.map(Cue::Wash))
         .chain(Kitchen::ALL.map(Cue::Kitchen))
+        .chain(Bedding::ALL.map(Cue::Bedding))
         .chain(DRY_ONLY_EXTRAS)
         .chain(Ambience::sections())
         .chain(
@@ -594,6 +608,7 @@ impl SampleBank {
     }
     fn normalize_cue_key(cue: Cue) -> Cue {
         match cue {
+            Cue::Step { surface, take, .. } => surface.sample_key(take),
             Cue::Ambience(kind, section) => Cue::Ambience(kind, section % Ambience::COUNT),
             Cue::Broadcast(station, gain) => Cue::Broadcast(station, gain.clamp(1, 10)),
             Cue::UprightPiano { note, gain } => Cue::UprightPiano {
@@ -758,28 +773,13 @@ fn upsample_2x(src: &[i16]) -> Vec<i16> {
 }
 
 fn synthesize(cue: Cue) -> Vec<i16> {
-    match cue {
-        Cue::Step {
-            surface,
-            right,
-            second,
-        } => return foley::step(surface, right, second),
-        Cue::Ambience(kind, section) => return kind.pcm(section),
-        Cue::Wash(part) => return foley::wash(part),
-        Cue::Kitchen(part) => return foley::kitchen(part),
-        Cue::PanSizzle => return foley::kitchen(Kitchen::FryB),
-        Cue::CutleryClink => return foley::kitchen(Kitchen::SpoonB),
-        Cue::Open | Cue::Close => return foley::door(cue == Cue::Close),
-        Cue::ClinicalStep(right) => {
-            let mut shoe = foley::step(Surface::Ceramic, right, false);
-            for sample in &mut shoe {
+    if let Some(recording) = foley::recording(cue) {
+        let mut pcm = recording.pcm();
+        if matches!(cue, Cue::ClinicalStep(_)) {
+            for sample in &mut pcm {
                 *sample /= 3;
             }
-            return shoe;
         }
-        _ => {}
-    }
-    if let Some(pcm) = foley::handling(cue) {
         return pcm;
     }
     if let Cue::Broadcast(station, gain) = cue {
@@ -984,15 +984,18 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         }
         Cue::ClinicalStep(_)
         | Cue::Step { .. }
+        | Cue::Scuff { .. }
         | Cue::Open
         | Cue::Close
         | Cue::Wash(_)
+        | Cue::Bedding(_)
         | Cue::Kitchen(_)
         | Cue::ClothRustle
         | Cue::PageTurn
         | Cue::PaperUnwrapCrunch
         | Cue::BagRustle
         | Cue::ShelfHandling
+        | Cue::Handle { .. }
         | Cue::ShelfToBag
         | Cue::PanSizzle
         | Cue::CutleryClink
@@ -2748,6 +2751,7 @@ impl MusicChanges {
 
 #[derive(Default)]
 pub(crate) struct LivingSoundscape {
+    bedding: bedding::Listener,
     water: water::Listener,
     kitchen: kitchen::Listener,
     footfalls: foley::Footfalls,
@@ -2882,6 +2886,7 @@ fn estimate_cue_world_pos(
         | Cue::BankCoins
         | Cue::ShelfToBag
         | Cue::ShelfHandling
+        | Cue::Handle { .. }
         | Cue::WoodShelf
         | Cue::BagRustle
         | Cue::ClayBoard
@@ -3625,6 +3630,9 @@ pub(crate) fn dispatch(
         .world
         .agent_fixture_use(expedition.world.active_protagonist_id());
     explicit_spatial.extend(soundscape.water.listen(&expedition, user, now_s));
+    soundscape
+        .bedding
+        .listen(&expedition, &mut explicit_spatial);
     explicit_spatial.extend(soundscape.kitchen.listen(&expedition, user, now_s));
     let exp = &mut *expedition;
     if let Some((cue, grip)) = exp
@@ -3887,18 +3895,8 @@ pub(crate) fn dispatch(
         // A decoded contact is cheap and cannot be deferred. Otherwise a
         // simultaneous first-use material and valve would drop one attack.
         // Keep procedural synthesis within its per-frame budget.
-        if !matches!(
-            eff_cue.cue,
-            Cue::Step { .. }
-                | Cue::ClinicalStep(_)
-                | Cue::Open
-                | Cue::Close
-                | Cue::Wash(_)
-                | Cue::Kitchen(_)
-                | Cue::PanSizzle
-                | Cue::CutleryClink
-                | Cue::Ambience(..)
-        ) && !pcm_bank().is_cached(eff_cue.cue, eff_cue.enclosure)
+        if foley::recording(eff_cue.cue).is_none()
+            && !pcm_bank().is_cached(eff_cue.cue, eff_cue.enclosure)
         {
             if is_heavy_async_cue(eff_cue.cue)
                 || cold_short_synth_count >= MAX_COLD_SHORT_CUES_PER_FRAME
@@ -4252,6 +4250,20 @@ mod tests {
         let hands = brightness(Cue::ShelfHandling);
         assert!(brightness(Cue::PageTurn) > cloth && brightness(Cue::PaperUnwrapCrunch) > cloth);
         assert!(paper > 3.0 * cloth && paper > 3.0 * hands);
+        for sound in foley::handling() {
+            if let Cue::Handle {
+                object,
+                setting_down: false,
+            } = sound
+            {
+                let down = Cue::Handle {
+                    object,
+                    setting_down: true,
+                };
+                assert_ne!(brightness(sound), brightness(down));
+                assert_ne!(sound.samples(), down.samples());
+            }
+        }
         let stow = Cue::ShelfToBag.samples();
         let lift = Cue::ShelfHandling.samples();
         let late = STOW_ONSET * RATE_SCALE;
@@ -4355,6 +4367,7 @@ mod tests {
         for cue in foley
             .into_iter()
             .chain(Wash::ALL.map(Cue::Wash))
+            .chain(Bedding::ALL.map(Cue::Bedding))
             .chain(Kitchen::ALL.map(Cue::Kitchen))
         {
             let dry = Sound::new(cue, None).samples();

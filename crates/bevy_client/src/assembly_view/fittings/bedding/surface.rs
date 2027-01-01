@@ -10,6 +10,7 @@ pub(in crate::assembly_view::fittings) struct Surface {
     pub(super) rear: f32,
     pub(super) front: f32,
     pub(super) side: [f32; 2],
+    pub(super) foot_bar: f32,
     pub(super) quilt: Box<[f32]>,
     bands: Box<[Vec<[u16; 3]>]>,
 }
@@ -59,6 +60,7 @@ impl Surface {
         let mut bands = vec![Vec::new(); 1 + depth / BAND_MM];
         let mut quilt = vec![0f32; depth + 1];
         let at = |z: f32| ((z - rear) / MM).round().clamp(0., depth as f32) as usize;
+        let mut foot_bar = height;
         for tri in cloth.indices.chunks_exact(3) {
             let corners = [0, 1, 2].map(|i| cloth.vertices[usize::from(tri[i])].xyz);
             let lo = corners.into_iter().reduce(Vec3::min).expect("triangle");
@@ -67,6 +69,9 @@ impl Surface {
             // barycentric tolerance used by the exact height test.
             for band in &mut bands[at(lo.z - MM) / BAND_MM..=at(hi.z + MM) / BAND_MM] {
                 band.push([tri[0], tri[1], tri[2]]);
+            }
+            if hi.z >= f32::from(z) * MM + 0.18 {
+                foot_bar = foot_bar.max(hi.y);
             }
             if (hi.y - height).abs() < 0.045 && hi.z >= 0.25 && lo.z <= 0.45 {
                 side[0] = side[0].min(lo.x);
@@ -87,6 +92,7 @@ impl Surface {
             .position(|y| (*y - height).abs() > 0.05)
             .map_or(depth, |n| n + start);
         Self {
+            foot_bar: foot_bar - height,
             rear,
             side,
             front: rear + edge as f32 * MM,

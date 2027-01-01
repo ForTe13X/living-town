@@ -72,6 +72,14 @@ impl Run {
             mounted.emit(&mut batch, &self.finishes);
             mounted.install_lights(commands, parent, self.site, at);
             let fit = mounted.fit;
+            fit.install_chair(
+                commands,
+                (meshes, assets),
+                parent,
+                self.site,
+                at,
+                &self.finishes,
+            );
             if let Some(tap) = water::Outlet::new(&fit) {
                 live::install_one(commands, parent, self.site, at, tap);
             }

@@ -431,6 +431,16 @@ pub fn build_chamfered_daypack_mesh(width: f32, height: f32, depth: f32, bevel: 
     mesh
 }
 
+/// One opposed thumb. The offset axes carry the material with the
+/// wrist after the cabinet releases it, including the last turn down.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pinch {
+    pub right: bool,
+    pub thumb: [Quat; 3],
+    pub weight: f32,
+    pub transport: Quat,
+}
+
 /// Live 72-joint anatomical pose snapshot computed each frame in `explorer_figure::animate`
 /// and applied directly onto the unified CC0 v3 `LOD0` player actor in `explorer_skin::sync`.
 #[derive(Component, Clone, Copy, Debug)]
@@ -483,6 +493,7 @@ pub struct PlayerCc0Pose {
     pub finger_splay: [f32; 2],
     /// `[left, right]` thumb curl multiplier (`0.45` bare relaxed, `0.64..0.68` gripping prop).
     pub thumb_grip: [f32; 2],
+    pub(crate) pinch: Option<Pinch>,
     /// Live horizontal speed (`m/s`) mirrored onto `SimCastActor::move_speed_mps`.
     pub move_speed_mps: f32,
     /// Turn angular velocity (`rad/s`) mirrored onto `SimCastActor::yaw_vel_rad_s`.
@@ -535,6 +546,7 @@ impl Default for PlayerCc0Pose {
             finger_curl: [0.32, 0.32],
             finger_splay: [1.0, 1.0],
             thumb_grip: [0.45, 0.45],
+            pinch: None,
             move_speed_mps: 0.0,
             yaw_vel_rad_s: 0.0,
             moka_pour_01: 0.0,
@@ -796,6 +808,14 @@ pub(crate) fn evaluate_player_cc0_bone_char_rot(
                 pose.finger_splay[side_idx],
                 pose.thumb_grip[side_idx],
             );
+            let delta = if digit == 0
+                && (1..=3).contains(&phalanx)
+                && let Some(clasp) = pose.pinch.filter(|c| c.right == is_right)
+            {
+                delta.slerp(clasp.thumb[usize::from(phalanx - 1)], clasp.weight)
+            } else {
+                delta
+            };
             (Vec3::ZERO, delta, false)
         }
     }

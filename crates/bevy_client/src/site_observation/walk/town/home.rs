@@ -269,7 +269,7 @@ pub(super) fn serve(walk: &mut Walk, exp: &mut Expedition, at: StoreyPosition) {
                 .into_iter()
                 .find(|b| b.at == stop.at);
             if let Some(bin) = bin
-                && let Some(item) = returning.or_else(|| bin.stacks.first().map(|s| s.item))
+                && let Some(item) = returning.or_else(|| RestStop::wardrobe_item(world, &bin))
             {
                 let action = if returning.is_some() {
                     StockTransfer::Return

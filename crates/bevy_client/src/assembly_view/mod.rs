@@ -81,6 +81,7 @@ mod fittings;
 pub(crate) use fittings::bedding::{BedMotion, GettingUp, bed_motion, sleep_phase};
 pub(crate) use fittings::contact::{BodyContact, body_contact, body_contact_for};
 pub(crate) use fittings::cook::MealContact;
+pub(crate) use fittings::dining::SeatTransfer;
 pub(crate) use fittings::eating::{Eating, eating_for};
 pub(crate) use fittings::models::preview_fittings;
 pub(crate) use fittings::operation::{StationPose, StationTask, station_pose, station_pose_for};
@@ -253,7 +254,7 @@ pub enum Lod {
     Far,
 }
 
-pub(crate) use handoff::shelf_grip;
+pub(crate) use handoff::{Article, HeldUnit, ShelfTarget, shelf_grip};
 
 pub fn ground(point: Point) -> Vec3 {
     Vec3::new(point.x as f32, 0.0, point.y as f32)
@@ -1377,6 +1378,7 @@ impl Plugin for AssemblyViewPlugin {
                     crate::explorer_figure::animate,
                     crate::explorer_figure::sync_skin,
                     crate::room_camera::finish_aim,
+                    handoff::carry,
                     crate::houseplants::carry_model,
                     crate::postal::sync,
                     crate::laundry::carry_model,
@@ -1395,6 +1397,7 @@ impl Plugin for AssemblyViewPlugin {
                         non_grid::sync_active_non_grid_interior,
                         non_grid::interior::projection::play,
                         non_grid::interior::drives::run,
+                        fittings::dining::move_chairs,
                         fittings::live::run::<fittings::water::Outlet>,
                         fittings::live::run::<fittings::cook::Cooking>,
                         fittings::live::run::<fittings::trundle::Trundle>,

@@ -40,7 +40,7 @@ impl HomeFloor {
             .or_else(|| {
                 self.points
                     .iter()
-                    .filter(|p| !self.rest.contains(p))
+                    .filter(|p| !self.rest.contains(p) && !self.floor_pots.contains(p))
                     .nth(member.saturating_sub(self.rest.len()))
                     .copied()
             })
@@ -95,7 +95,9 @@ impl HomeFloor {
         for &p in self.points.iter() {
             if !graph.can_pause(p) {
                 passages.push(p);
-            } else if let Some(priority) = rank(p) {
+            } else if !self.floor_pots.contains(&p)
+                && let Some(priority) = rank(p)
+            {
                 options.push((priority, graph.degree(p), p));
             }
         }

@@ -131,6 +131,7 @@ impl HouseholdMember {
 pub struct Household {
     pub id: u64,
     pub building: Point,
+    /// Stable family and pantry address. A movable furnishing can displace the first member.
     pub home: StoreyPosition,
     pub district: Point,
     pub kind: HouseholdKind,
@@ -601,7 +602,6 @@ impl HouseholdLedger {
         let (kind, count) = sample_household_composition(draw, bedroom_count);
         let dinner_minute = 18 * 60 + ((draw >> 16) % 90) as u16; // 18:00..19:29
         let member_slots = resolve_distinct_member_slots(home, interior_slots, count);
-        let primary_home = member_slots.first().copied().unwrap_or(home);
 
         let mut members = Vec::with_capacity(count);
         for (slot, &slot_pos) in member_slots.iter().enumerate().take(count) {
@@ -697,12 +697,11 @@ impl HouseholdLedger {
             self.agent_to_household.insert(m.agent, idx);
         }
         self.home_to_household.insert(home, idx);
-        self.home_to_household.entry(primary_home).or_insert(idx);
-        self.pantry_to_household.insert(primary_home.point, idx);
+        self.pantry_to_household.insert(home.point, idx);
         self.households.push(Household {
             id: hid,
             building,
-            home: primary_home,
+            home,
             district,
             kind,
             bedroom_count: bedroom_count.clamp(1, 4),
@@ -798,7 +797,6 @@ impl HouseholdLedger {
         };
         let member_slots =
             resolve_distinct_member_slots(home, interior_slots, member_ages.len().max(1));
-        let primary_home = member_slots.first().copied().unwrap_or(home);
         let mut members = Vec::with_capacity(member_ages.len());
         let mut commute_sum = 0u64;
         let mut commute_count = 0u64;
@@ -879,8 +877,7 @@ impl HouseholdLedger {
             self.agent_to_household.insert(m.agent, idx);
         }
         self.home_to_household.insert(home, idx);
-        self.home_to_household.entry(primary_home).or_insert(idx);
-        self.pantry_to_household.insert(primary_home.point, idx);
+        self.pantry_to_household.insert(home.point, idx);
         self.demographics.insert(
             hid,
             crate::urban_demographics::DemographicProfile {
@@ -898,7 +895,7 @@ impl HouseholdLedger {
         self.households.push(Household {
             id: hid,
             building,
-            home: primary_home,
+            home,
             district,
             kind,
             bedroom_count: bedroom_count.clamp(1, 4),

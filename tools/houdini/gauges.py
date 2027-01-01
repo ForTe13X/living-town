@@ -2,7 +2,7 @@
 
 import json
 from collections import Counter
-from math import ceil, cos, sin, sqrt, tau
+from math import ceil, cos, inf, sin, sqrt, tau
 from struct import Struct
 
 from joinery import EMITTERS, FINISHES, cross
@@ -14,11 +14,11 @@ TRIANGLE = Struct("<3H")
 
 
 def delta(b, a):
-    return tuple(v - u for v, u in zip(b, a))
+    return b[0] - a[0], b[1] - a[1], b[2] - a[2]
 
 
 def dot(a, b):
-    return sum(v * u for v, u in zip(a, b))
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 def intersects(face, lo, hi):
@@ -60,15 +60,16 @@ def supports(face, x, z):
 
 def inspect_tray(name, row, faces):
     y, w, front, d, h = row
-    # Double positions first, including the asymmetric front/back limits.
-    lo = (-w, 2 * y, 2 * (front - d))
-    hi = (w, 2 * (y + h), 2 * front)
+    # Half millimetres are exact. The separating-axis test doubles
+    # the coordinates only for the faces passing its bounds check.
+    lo = (-w / 2, y, front - d)
+    hi = (w / 2, y + h, front)
     decks = []
     for face in faces:
-        if all(p[1] == y for p in face):
+        if face[0][1] == face[1][1] == face[2][1] == y:
             if cross(delta(face[1], face[0]), delta(face[2], face[0]))[1] > 0:
                 decks.append(face)
-        elif intersects([tuple(2 * k for k in p) for p in face], lo, hi):
+        elif intersects(face, lo, hi):
             raise ValueError(f"{name} at {y} mm obstructed by {face}")
     # Test the front and rear edges and every column centre at each depth.
     for i in range(13):
@@ -452,6 +453,42 @@ def inspect_slide(drawing, slide, footprint, trays, faces):
         raise ValueError(f"Blocked or detached slide handle in {name}")
 
 
+def inspect_chair(drawing, chair, faces):
+    """Check both hand contacts and a straight retreat from under the table."""
+    name = drawing.name
+    fixed = faces[: chair["triangle"]]
+    moving = faces[chair["triangle"] :]
+    if (not fixed) != (drawing.chair[0] == 0):
+        raise ValueError(f"Bad chair partition in {name}")
+    if not 300 <= chair["pull"] <= 420 or chair["pull"] != drawing.chair[3]:
+        raise ValueError(f"Bad chair travel in {name}")
+    grips = chair["grips"]
+    if len(grips) != 2 or not 200 <= grips[1][0] - grips[0][0] <= 390:
+        raise ValueError(f"Bad backrest spacing in {name}")
+    for x, y, z in grips:
+        small = (x - 2, y - 2, z - 2), (x + 2, y + 2, z + 2)
+        air = (x - 24, y - 24, z + 14), (x + 24, y + 24, drawing.depth)
+        if not (
+            700 <= y <= 950
+            and any(intersects(f, *small) for f in moving)
+            and not any(intersects(f, *air) for f in moving)
+        ):
+            raise ValueError(f"Unusable backrest in {name}")
+    if not fixed:
+        return
+    # Prove separation along +Z in height bands. Each band includes
+    # whole triangles wherever they cross either limit. The feet,
+    # cushion and rails can only get farther from the fixed geometry.
+    for lo in range(0, 1000, 100):
+        def section(group):
+            for f in group:
+                if min(v[1] for v in f) <= lo + 100 and max(v[1] for v in f) >= lo:
+                    yield from (v[2] for v in f)
+        if max(section(fixed), default=-inf) >= min(section(moving), default=inf):
+            raise ValueError(f"Blocked chair travel in {name}")
+
+
+
 def inspect_bridge(trays, faces):
     """Protect the space above the user and the decor mount on the crown."""
     if (
@@ -471,6 +508,8 @@ def inspect_trundle(parts):
     """Sweep the folded carriage under the bed, then lift outside the apron."""
     if not parts:
         return
+    if parts.keys() != set(_TRUNDLE):
+        raise ValueError("Incomplete trundle assembly")
     head, base, leaf = (parts[k] for k in _TRUNDLE)
     (_, hx, hy, hz, ha), (_, lx, ly, lz, la) = (
         info["contact"] for info, _ in (head, leaf)
@@ -524,6 +563,79 @@ def inspect_trundle(parts):
         raise ValueError("Unsupported trundle lift")
 
 
+def unpack_parts(kit):
+    """Index each model once, with identical bounds for the cache and gauges."""
+    if len(kit) < HEADER.size:
+        raise ValueError("Missing fitting header")
+    magic, size = HEADER.unpack_from(kit)
+    offset = HEADER.size + size
+    if magic != MAGIC or offset > len(kit):
+        raise ValueError("Unexpected fitting format or header length")
+    header = json.loads(kit[HEADER.size : offset])
+    if not isinstance(header, dict) or not isinstance(header.get("models"), list):
+        raise ValueError("Invalid fitting catalogue")
+    if header.get("finishes") != [[k, v] for k, v in FINISHES.items()]:
+        raise ValueError("Unexpected fitting finish schedule")
+    parts = {}
+    for info in header["models"]:
+        if not isinstance(info, dict):
+            raise ValueError("Invalid fitting record")
+        name = info.get("name")
+        n, m = info.get("vertices"), info.get("triangles")
+        if not isinstance(name, str) or not name:
+            raise ValueError("Invalid fitting name")
+        if not all(type(v) is int and 0 < v <= 65535 for v in (n, m)):
+            raise ValueError(f"Invalid fitting counts in {name}")
+        end = offset + n * VERTEX.size + m * TRIANGLE.size
+        if name in parts or end > len(kit):
+            raise ValueError(f"Invalid or duplicate fitting {name}")
+        parts[name] = info, bytes(kit[offset:end])
+        offset = end
+    if offset != len(kit):
+        raise ValueError("Trailing fitting data")
+    return parts
+
+
+def checked_faces(name, vertices, triangles, split, label):
+    """Check the winding at each corner. Coincident hard edges still meet
+    even when their two triangles use different normals or finishes.
+    """
+    xyz = [v[:3] for v in vertices]
+    normals = [v[3:6] for v in vertices]
+    edges = Counter()
+    faces = []
+    for i, (a, b, c) in enumerate(triangles):
+        if max(a, b, c) >= len(vertices):
+            raise ValueError(f"Unknown vertex in triangle {i} of {name}")
+        if split:
+            cut = split["vertex"]
+            if i < split["triangle"]:
+                valid = a < cut and b < cut and c < cut
+            else:
+                valid = a >= cut and b >= cut and c >= cut
+            if not valid:
+                raise ValueError(f"Mixed {label} and fixed faces in {name}")
+        p, q, r = xyz[a], xyz[b], xyz[c]
+        normal = cross(delta(q, p), delta(r, p))
+        if (
+            dot(normal, normals[a]) <= 0
+            or dot(normal, normals[b]) <= 0
+            or dot(normal, normals[c]) <= 0
+        ):
+            raise ValueError(
+                f"Inverted or collapsed triangle {i} in {name} at {(p, q, r)}, "
+                f"normals {[normals[j] for j in (a, b, c)]}"
+            )
+        edges[r, p] += 1
+        edges[p, q] += 1
+        edges[q, r] += 1
+        faces.append((p, q, r))
+    if any(edges[b, a] != weight for (a, b), weight in edges.items()):
+        raise ValueError(f"Open or flipped edges in {name}")
+    return faces
+
+
+
 class ValidationSession:
     """Keep only the last fully checked kit in a live Houdini process."""
 
@@ -532,10 +644,14 @@ class ValidationSession:
         self._parts = {}
 
     def validate(self, data, drawings):
-        # Socket checks can depend on another drawing's footprint. Any
-        # revision of the catalogue or finish schedule invalidates all rows.
+        # Inspect actual scene triangles below. Nominal stock contributes
+        # only its lights to the gauges. Retain all other fields, including
+        # the nested moving drawings and footprints of attached modules.
+        def measurements(drawing):
+            return {**vars(drawing), "parts": drawing.diffusers}
+
         plan = json.dumps(
-            (drawings, list(FINISHES.items())), default=vars, allow_nan=False
+            (drawings, list(FINISHES.items())), default=measurements, allow_nan=False
         )
         checked = {}
         previous = self._parts if self._plan == plan else {}
@@ -551,12 +667,7 @@ def validate(data, drawings):
 
 def _validate(data, drawings, previous, checked):
     """Keep artist edits inside the plan and the working air space clear."""
-    magic, length = HEADER.unpack_from(data)
-    start = HEADER.size
-    offset = start + length
-    header = json.loads(data[start:offset])
-    if magic != MAGIC or header["finishes"] != [[k, v] for k, v in FINISHES.items()]:
-        raise ValueError("Unsupported fitting version or finish schedule")
+    parts = unpack_parts(data)
     catalogue = {d.name: d for d in drawings}
     modules = {
         role: catalogue[role]
@@ -564,32 +675,33 @@ def _validate(data, drawings, previous, checked):
         for role, *_ in drawing.pads
         if role in catalogue
     }
-    count = 0
-    trundle = {}
-    for info in header["models"]:
-        name = info["name"]
-        drawing = catalogue.pop(name)
-        w, d = info["footprint"]
-        n, m = info["vertices"], info["triangles"]
-        if (w, d) != (drawing.width, drawing.depth) or not (
-            0 < n <= 65535 and 0 < m <= 65535
-        ):
-            raise ValueError(f"Bad fitting dimensions in {name}")
-        # A published kit must pass the same gauges as a full build. Only
-        # reuse byte-identical inputs. The pull-out bed always goes through
-        # together because its travel depends on three separate meshes.
-        if checked is not None and name not in _TRUNDLE:
-            end = offset + VERTEX.size * n + TRIANGLE.size * m
-            row = (json.dumps(info, allow_nan=False), bytes(data[offset:end]))
+    if parts.keys() != catalogue.keys() or len(catalogue) != len(drawings):
+        raise ValueError("Incomplete fitting catalogue")
+    changed = set(parts)
+    if checked is not None:
+        for name, (info, mesh) in parts.items():
+            row = json.dumps(info, allow_nan=False), mesh
             checked[name] = row
             if previous.get(name) == row:
-                count += m
-                offset = end
-                continue
-        vertices = [
-            VERTEX.unpack_from(data, offset + i * VERTEX.size) for i in range(n)
-        ]
-        offset += VERTEX.size * n
+                changed.remove(name)
+        # A pull-out bed has one swept volume across three objects. A
+        # change to any one member requires all three to pass together.
+        if changed.intersection(_TRUNDLE):
+            changed.update(_TRUNDLE)
+    count = 0
+    trundle = {}
+    for name, (info, mesh) in parts.items():
+        if name not in changed:
+            count += info["triangles"]
+            continue
+        drawing = catalogue[name]
+        w, d = info["footprint"]
+        n, m = info["vertices"], info["triangles"]
+        if (w, d) != (drawing.width, drawing.depth):
+            raise ValueError(f"Bad fitting dimensions in {name}")
+        cut = VERTEX.size * n
+        view = memoryview(mesh)
+        vertices = list(VERTEX.iter_unpack(view[:cut]))
         if min(v[1] for v in vertices) != 0:
             raise ValueError(f"Bad floor contact in {name}")
         if name in modules and max(p[1] for p in vertices) > MODULE_CLEARANCE:
@@ -608,43 +720,32 @@ def _validate(data, drawings, previous, checked):
         drive = info.get("drive")
         slide = info.get("slide")
         wall = info.get("wall")
+        chair = info.get("chair")
         if (
             (slide is not None) != bool(drawing.slide)
             or (drive is not None) != bool(drawing.drive)
             or (wall is not None) != (drawing.wall is not None)
-            or sum(p is not None for p in (drive, slide, wall)) > 1
+            or (chair is not None) != bool(drawing.chair)
+            or sum(p is not None for p in (drive, slide, wall, chair)) > 1
         ):
             raise ValueError(f"Missing or unexpected assembly in {name}")
-        split = drive if drive is not None else slide if slide is not None else wall
-        label = "spindle" if drive else "panel" if slide else "wall assembly"
+        split = next((s for s in (drive, slide, wall, chair) if s is not None), None)
+        label = "spindle" if drive else "panel" if slide else "chair" if chair else "wall assembly"
         if split is not None and not (
             isinstance(split, dict)
             and type(split.get("triangle")) is int
             and type(split.get("vertex")) is int
-            and 0 < split["triangle"] < m and 0 < split["vertex"] < n
+            and (
+                (0 < split["triangle"] < m and 0 < split["vertex"] < n)
+                or (chair is not None and split["triangle"] == split["vertex"] == 0)
+            )
         ):
             raise ValueError(f"Invalid {label} partition in {name}")
-        edges = Counter()
-        faces = []
-        for i in range(m):
-            ids = TRIANGLE.unpack_from(data, offset)
-            offset += TRIANGLE.size
-            if split and any(
-                (v < split["vertex"]) != (i < split["triangle"]) for v in ids
-            ):
-                raise ValueError(f"Mixed {label} and fixed faces in {name}")
-            face = [vertices[j][:3] for j in ids]
-            normal = cross(delta(face[1], face[0]), delta(face[2], face[0]))
-            if any(dot(normal, vertices[j][3:6]) <= 0 for j in ids):
-                raise ValueError(
-                    f"Inverted or collapsed triangle {i} in {name} at {face}, "
-                    f"normals {[vertices[j][3:6] for j in ids]}"
-                )
-            for j, p in enumerate(face):
-                edges[face[j - 1], p] += 1
-            faces.append(face)
-        if any(edges[b, a] != weight for (a, b), weight in edges.items()):
-            raise ValueError(f"Open or flipped edges in {name}")
+        faces = checked_faces(
+            name, vertices, TRIANGLE.iter_unpack(view[cut:]), split, label
+        )
+        if chair:
+            inspect_chair(drawing, chair, faces)
         sweep = inspect_drive(name, drive, (w, d), faces) if drive else None
         if slide:
             inspect_slide(drawing, slide, (w, d), info["trays"], faces)
@@ -668,7 +769,8 @@ def _validate(data, drawings, previous, checked):
             ):
                 raise ValueError(f"Unusable freestanding installation in {name}")
         inspect_jets(name, jets, faces, wall)
-        inspect_pads(drawing, info.get("pads", []), faces, modules, info.get("contact"))
+        stationary = faces[: chair["triangle"]] if chair else faces
+        inspect_pads(drawing, info.get("pads", []), stationary, modules, info.get("contact"))
         contact = info.get("contact")
         inspect_entry(contact, jets, info.get("sill"), faces, d)
         if bool(contact) != bool(drawing.contact):
@@ -681,7 +783,7 @@ def _validate(data, drawings, previous, checked):
                 all(abs(v[1] - y) <= 1 for v in face)
                 and cross(delta(face[1], face[0]), delta(face[2], face[0]))[1] > 0
                 and supports(face, x, z)
-                for face in faces
+                for face in (faces[chair["triangle"] :] if chair else faces)
             )
             if not exposed or any(
                 intersects(f, (x - 45, y + 1, z - 45), (x + 45, y + 180, z + 45))
@@ -727,7 +829,6 @@ def _validate(data, drawings, previous, checked):
             if not slide:
                 inspect_tray(name, row, faces)
             previous_top = y + h
-    if offset != len(data) or catalogue:
-        raise ValueError("Incomplete fitting catalogue or trailing bytes")
-    inspect_trundle(trundle)
+    if trundle:
+        inspect_trundle(trundle)
     return count

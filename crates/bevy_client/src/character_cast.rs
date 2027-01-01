@@ -6771,7 +6771,7 @@ fn assemble_resident_wardrobe_meshes(
             let weave = fabric_weave_for_garment_slot(mesh_idx);
             let coil_tex = assets.coils.as_ref().and_then(|c| c.get(mesh_idx));
             let coiled = coil_tex.is_some() && is_hair;
-            let panel = crate::character_registry::Front::for_slot(mesh_idx);
+            let panel = pattern.panel();
             let mut base_mat = if let Some(maps) = coil_tex.filter(|_| is_hair) {
                 let mut hair = build_openpbr_hair_material(color, maps, None);
                 hair.anisotropy_strength = 0.14;
@@ -8836,18 +8836,11 @@ pub(crate) fn evaluate_cc0_biomech_pose_with_state(
                 let held = resolve_actor_unified_prop_kind(actor, None, gesture_opt, false)
                     .or((posture == ActorPosture::CarryBag)
                         .then_some(UnifiedPropKind::WovenMarketTote));
-                let gain =
-                    stride::swing_weight(loco_ref.movement_weight(walking), loco_ref.speed_mps);
+                let cycle = loco_ref.swing(walking);
                 let mut arm = |i: usize| {
                     let right = i == 1;
                     let side = if right { -1. } else { 1. };
-                    let a = stride::free_arm(
-                        loco_ref.stride_phase,
-                        gain,
-                        loco_ref.sprint_01,
-                        right,
-                        loco_ref.hip_half_width,
-                    );
+                    let a = cycle.free_arm(right, loco_ref.hip_half_width);
                     let pitch = a.upper.z.atan2(-a.upper.y);
                     if let Some(kind) = held.filter(|p| p.is_right_hand() == right) {
                         // Hanging loads swing much less. A cup needs the elbow

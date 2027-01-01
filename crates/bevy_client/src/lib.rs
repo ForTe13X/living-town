@@ -10117,8 +10117,9 @@ fn perform_explorer_step(
     if expedition.world.step(dx, dy) {
         let point = expedition.world.player();
         if let Some(loco) = locomotion {
+            let previous = loco.passage;
             loco.passage = foot_travel::Passage::begin(
-                loco.passage,
+                previous,
                 from,
                 point,
                 diagonal,
@@ -10126,15 +10127,30 @@ fn perform_explorer_step(
                 expedition.step_cooldown,
                 now,
             );
-            if let Some(exit) = exit
-                && exit.motion.contact.current_floor(&expedition.world)
-                && let Some(step) = loco.passage.as_mut()
-            {
-                let delay = exit.follow_step(expedition);
-                step.wait_for_rise(delay);
-                expedition.step_cooldown = seconds + delay;
-                loco.distance_accum = 0.;
-                loco.velocity = Vec2::ZERO;
+            if let Some(step) = loco.passage.as_mut() {
+                let delay = if let Some(exit) =
+                    exit.filter(|e| e.motion.contact.current_floor(&expedition.world))
+                {
+                    let delay = exit.follow_step(expedition);
+                    step.wait_for_support(delay);
+                    Some(delay)
+                } else if expedition.world.generation_version()
+                    >= worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION
+                    && expedition.stair_motion.is_none()
+                    && expedition.door_transfer.is_none()
+                    && expedition.world.held_stretcher().is_none()
+                    && !loco.sprint_active
+                {
+                    step.join_turn(previous, from)
+                } else {
+                    None
+                };
+                if let Some(delay) = delay {
+                    expedition.step_cooldown = seconds + delay;
+                    loco.distance_accum = 0.;
+                    loco.velocity = Vec2::ZERO;
+                }
+                step.track(expedition);
             }
             let velocity = loco.passage.and_then(|p| p.velocity(point, now));
             expedition.world.set_protagonist_manual_vel(velocity);
@@ -10185,6 +10201,9 @@ pub(crate) fn move_explorer(
     // Only an accepted passage signals motion. The saved controller
     // remains at its reserved destination, even in a mid-stride save.
     let cell = expedition.world.player();
+    if let Some(step) = locomotion.as_deref_mut().and_then(|l| l.passage.as_mut()) {
+        step.observe(&expedition, now_secs);
+    }
     let velocity = if control_state.allows_path_movement() {
         locomotion
             .as_deref()
@@ -10210,12 +10229,12 @@ pub(crate) fn move_explorer(
     }
 
     expedition.step_cooldown -= dt;
-    // The destination is already reserved. Do not accumulate a
-    // second step while the first is still getting off the mattress.
+    // The destination is reserved. A rise or a planted turn has
+    // to finish before the next stride can accumulate distance.
     if locomotion
         .as_ref()
         .and_then(|l| l.passage)
-        .is_some_and(|p| p.rising(cell, now_secs))
+        .is_some_and(|p| p.preparing(cell, now_secs))
     {
         return;
     }

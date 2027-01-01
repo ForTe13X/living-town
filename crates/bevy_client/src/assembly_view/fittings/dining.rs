@@ -32,6 +32,7 @@ impl Lounge {
             yaw: self.facing.x.atan2(self.facing.z),
             sleep: false,
             food: Some(self.tray().plate_on_tray()?.food_point()? - self.facing),
+            backrest: None,
             picture: None,
             address,
             level,
@@ -136,6 +137,97 @@ pub(super) fn contact(
         seat.food = Some(delta(standing, table) + plate.food_point()?);
     }
     Some(seat)
+}
+
+/// Progress from the aisle to a loaded seat. The return uses the same
+/// samples backwards, including after a load or a change of protagonist.
+pub(crate) struct SeatTransfer;
+
+impl SeatTransfer {
+    pub(super) fn meal_edge(duration: f32) -> f32 {
+        (duration * 0.375).min(1.95)
+    }
+
+    pub(crate) fn phase(user: sandbox_world::routines::FixtureUse) -> f32 {
+        let seconds = f32::from(user.total_ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32();
+        let u = user.timing.fraction();
+        let edge = if eating::serving(user.activity).is_some() {
+            Self::meal_edge(seconds)
+        } else {
+            (0.40 * seconds).min(1.25)
+        };
+        (u.min(1. - u) * seconds / edge).clamp(0., 1.)
+    }
+
+    // The backrest moves only under the hand or under the seated hips.
+    pub(crate) const GRASP: f32 = 0.29;
+    pub(crate) const RELEASE: f32 = 0.42;
+    pub(crate) const SLIDE: f32 = 0.83;
+
+    pub(crate) fn extension(phase: f32) -> f32 {
+        let t = ((phase - Self::GRASP) / (Self::RELEASE - Self::GRASP))
+            .min((1. - phase) / (1. - Self::SLIDE))
+            .clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+}
+
+#[derive(Component)]
+pub(in crate::assembly_view) struct ChairPart {
+    site: Point,
+    at: worldgen::storeys::StoreyPosition,
+    travel: Vec3,
+}
+
+impl Fitted {
+    pub(in crate::assembly_view) fn install_chair(
+        &self,
+        commands: &mut Commands,
+        (meshes, assets): (&mut Assets<Mesh>, &ViewAssets),
+        parent: Entity,
+        site: Point,
+        at: worldgen::storeys::StoreyPosition,
+        finishes: &Finishes,
+    ) {
+        let Some(guide) = self.model.chair else {
+            return;
+        };
+        let mut batch = Batch::default();
+        self.emit_section(
+            &mut batch,
+            finishes,
+            guide.split.vertex..self.model.vertices.len(),
+            guide.split.triangle * 3..self.model.indices.len(),
+        );
+        let part = batch
+            .spawn(commands, meshes, assets, parent)
+            .expect("loose chair mesh");
+        commands.entity(part).insert(ChairPart {
+            site,
+            at,
+            travel: self.frame.rot * Vec3::Z * (f32::from(guide.pull) * MM),
+        });
+    }
+}
+
+/// Keep the table and its place setting in the fixed batch. Each loose
+/// chair gets one mesh for its lifetime, even in a room with many diners.
+pub(in crate::assembly_view) fn move_chairs(
+    expedition: Res<crate::Expedition>,
+    mut chairs: Query<(&ChairPart, &mut Transform)>,
+) {
+    for (chair, mut pose) in &mut chairs {
+        let shift = expedition
+            .world
+            .fixture_users(chair.site, chair.at)
+            .find(|u| u.service == sandbox_world::ai::affordances::AffordanceKind::DiningChair)
+            .map_or(Vec3::ZERO, |u| {
+                chair.travel * SeatTransfer::extension(SeatTransfer::phase(u))
+            });
+        if pose.translation != shift {
+            pose.translation = shift;
+        }
+    }
 }
 
 #[cfg(test)]

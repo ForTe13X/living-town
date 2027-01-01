@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import batch
+import gauges
 import workshop
 from fittings import catalogue
 
@@ -105,6 +106,37 @@ class BatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Contact count"):
             session.validate(kit, drawings)
 
+    def test_live_bed_rechecks_the_whole_sweep_when_one_contact_moves(self):
+        session = gauges.ValidationSession()
+        full = batch.unpack_parts(self.kit)
+        names = {"daybed", "bed_sled", "bed_leaf"}
+        drawings = [d for d in self.drawings if d.name in names]
+        parts = {d.name: full[d.name] for d in drawings}
+        ready = batch.pack_parts(parts.values())
+        count = session.validate(ready, drawings)
+        with patch("gauges.inspect_trundle", wraps=gauges.inspect_trundle) as sweep:
+            self.assertEqual(session.validate(ready, drawings), count)
+            sweep.assert_not_called()
+            parts["bed_leaf"][0]["contact"][4] = 1
+            with self.assertRaisesRegex(ValueError, "trundle travel"):
+                session.validate(batch.pack_parts(parts.values()), drawings)
+            self.assertEqual(set(sweep.call_args.args[0]), names)
+            self.assertEqual(session.validate(ready, drawings), count)
+            sweep.assert_called_once()
+
+    def test_invalid_counts_indices_and_duplicates_are_rejected_before_use(self):
+        first = self.drawings[0]
+        info, mesh = batch.unpack_parts(self.kit)[first.name]
+        for bad in (True, -1, 0, 65536, 0.5):
+            with self.subTest(count=bad), self.assertRaisesRegex(ValueError, "counts"):
+                batch.unpack_parts(batch.pack_parts([(dict(info, vertices=bad), mesh)]))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            batch.unpack_parts(batch.pack_parts([(info, mesh)] * 2))
+        pos = info["vertices"] * batch.VERTEX.size
+        broken = mesh[:pos] + b"\xff\xff" + mesh[pos + 2 :]
+        with self.assertRaisesRegex(ValueError, "Unknown vertex"):
+            gauges.validate(batch.pack_parts([(info, broken)]), [first])
+
     def test_incomplete_scene_identifies_the_required_output_before_publication(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -146,7 +178,12 @@ class BatchTest(unittest.TestCase):
                 Node(owner),
                 Node(owner + "/OUT_FITTING"),
             ]
-            self.assertEqual(workshop.export_selected(out), (first, second))
+            with patch.object(workshop, "catalogue", wraps=catalogue) as recipes:
+                self.assertEqual(workshop.export_selected(out), (first, second))
+                self.assertEqual(
+                    workshop.export_selected(out, verify=True), (first, second)
+                )
+                recipes.assert_called_once_with()
             reused = cook.call_args.args[1]
             self.assertEqual(set(reused), set(self.keys) - {first, second})
             cook.return_value = self.kit + b"!"
