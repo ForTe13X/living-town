@@ -106,6 +106,10 @@ pub(super) struct MarketReceivingAtlas {
 }
 
 impl MarketReceivingAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.by_chunk.contains_key(&chunk)
+    }
+
     pub(super) fn fit(world: &RegionalWorld) -> Self {
         let markets = world.market_pavilions();
         let empty = Self::default();

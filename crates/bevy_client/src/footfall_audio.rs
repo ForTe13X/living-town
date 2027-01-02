@@ -302,10 +302,13 @@ mod bedding;
 mod foley;
 mod kitchen;
 mod water;
+mod wildlife;
 pub use bedding::Bedding;
 pub use foley::{Ambience, ShelfObject, Surface};
 pub use kitchen::Kitchen;
 pub use water::Wash;
+pub(crate) use wildlife::Source as WildlifeSource;
+pub use wildlife::Wildlife;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Cue {
@@ -383,6 +386,7 @@ pub enum Cue {
     MokaPour,
     PanSizzle,
     CutleryClink,
+    Sip,
     MugSip,
     BrushTeeth,
     Wash(Wash),
@@ -397,13 +401,14 @@ pub enum Cue {
     TradeChime,
     DialogueMurmur,
     Ambience(Ambience, u8),
+    Wildlife(Wildlife, bool),
     /// `v50` procedural `48 kHz` 5-stem harmonic adaptive music bed routed through `VenueMixerPreset`
     /// LPF + 4-channel Hadamard FDN reverb (`venue_idx: 0..8`, `mood_idx: 0..4`).
     AdaptiveMusicBed {
         venue_idx: u8,
         mood_idx: u8,
     },
-    // Wave 7 (#660 Track C): 8 lazy procedural 48 kHz spatial per-SKU interaction foley cues.
+    // Per-item interaction sounds.
     BottleFizzPour,
     PaperUnwrapCrunch,
     SoapLatherBubbles,
@@ -460,7 +465,7 @@ impl Cue {
     }
 }
 
-const ALL: [Cue; 56] = [
+const ALL: [Cue; 57] = [
     Cue::BallBounce,
     Cue::Open,
     Cue::Close,
@@ -506,6 +511,7 @@ const ALL: [Cue; 56] = [
     Cue::MokaPour,
     Cue::PanSizzle,
     Cue::CutleryClink,
+    Cue::Sip,
     Cue::MugSip,
     Cue::BrushTeeth,
     Cue::ToiletFlush,
@@ -536,6 +542,11 @@ fn cues() -> impl Iterator<Item = Cue> {
         .chain(Bedding::ALL.map(Cue::Bedding))
         .chain(DRY_ONLY_EXTRAS)
         .chain(Ambience::sections())
+        .chain(
+            Wildlife::ALL
+                .into_iter()
+                .flat_map(|contact| [false, true].map(move |other| Cue::Wildlife(contact, other))),
+        )
         .chain(
             [
                 TelevisionChannel::Weather,
@@ -801,7 +812,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         RATE_SCALE
             * if matches!(cue, Cue::RailRoll | Cue::AirportShuttleRoll) {
                 32_000
-            } else if matches!(cue, Cue::ToiletFlush | Cue::CoffeeBrew) {
+            } else if matches!(cue, Cue::CoffeeBrew) {
                 24_000
             } else if matches!(cue, Cue::LaundryDrive { .. }) {
                 21_600
@@ -810,7 +821,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 Cue::LibraryPress | Cue::OilseedDrive | Cue::ConstructionDrive { .. }
             ) {
                 25_200
-            } else if matches!(cue, Cue::RailDoor { .. } | Cue::MokaPour | Cue::BrushTeeth) {
+            } else if matches!(cue, Cue::RailDoor { .. } | Cue::MokaPour) {
                 16_000
             } else if matches!(cue, Cue::LoadingShutter { .. } | Cue::ShuttleDoor { .. }) {
                 15000
@@ -820,7 +831,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                     | Cue::AlarmChime
                     | Cue::TradeChime
                     | Cue::BottleFizzPour
-                    | Cue::SoapLatherBubbles
                     | Cue::MedicineReliefChime
             ) {
                 11_200
@@ -999,6 +1009,13 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         | Cue::ShelfToBag
         | Cue::PanSizzle
         | Cue::CutleryClink
+        | Cue::Sip
+        | Cue::MugSip
+        | Cue::Stoneware
+        | Cue::BrushTeeth
+        | Cue::SoapLatherBubbles
+        | Cue::ToiletFlush
+        | Cue::Wildlife(..)
         | Cue::Ambience(..) => {
             unreachable!()
         }
@@ -1023,11 +1040,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 0, 1920, 143, 30, 69);
             impact(&mut out, 1030, 3010, 87, 29, 27);
             impact(&mut out, 1190, 1860, 537, 10, 20);
-        }
-        Cue::Stoneware => {
-            impact(&mut out, 0, 2340, 1097, 17, 8);
-            impact(&mut out, 42, 3570, 2167, 9, 5);
-            impact(&mut out, 290, 840, 144, 10, 56);
         }
         Cue::Curtain { closing } => {
             // Cloth slides along the rod; the bunched rings meet at the end of opening.
@@ -1142,34 +1154,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 );
             }
         }
-        Cue::MugSip => {
-            // Soft ceramic set-down + warm sip breath.
-            impact(&mut out, 0, 1_800, 620, 15, 34);
-            impact(&mut out, 2_100, 2_400, 290, 12, 82);
-        }
-        Cue::BrushTeeth => {
-            // Rhythmic crisp bristle scrub strokes.
-            for i in 0..5 {
-                let hz = if i % 2 == 0 { 520 } else { 610 };
-                impact(&mut out, i * 2_900, 2_300, hz, 16, 88);
-            }
-        }
-        Cue::ToiletFlush => {
-            // Chrome lever click + downward swirling water flush.
-            impact(&mut out, 0, 1_100, 940, 20, 32);
-            let mut rng = 0x47E3_2189_u32;
-            let mut lp = 0i32;
-            let len = out.len();
-            let start = 1_400 * RATE_SCALE;
-            for (i, s) in out.iter_mut().enumerate().skip(start) {
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = ((rng >> 16) as i32) - 32_768;
-                lp = (lp * 5 + white) / 6;
-                let t = (i - start) as f32 / len.saturating_sub(start).max(1) as f32;
-                let env = (t * 4.0).min(1.0) * (1.0 - t).powf(0.75);
-                *s += (lp as f32 * 0.11 * env) as i32;
-            }
-        }
         Cue::HandheldBlip => {
             impact(&mut out, 0, 1_200, 880, 13, 6);
             impact(&mut out, 1_450, 1_400, 1_175, 13, 6);
@@ -1218,33 +1202,6 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 let glug_mod = (t * 11.5 * std::f32::consts::TAU).sin().max(0.0);
                 let glug = glug_ph.sin() * glug_mod * win * 1_900.0;
                 *s = (pop + fizz + glug) as i32;
-            }
-        }
-        Cue::SoapLatherBubbles => {
-            // Soft wet hand scrub + tiny rising bubble pops (950..2200 Hz).
-            let len = out.len();
-            let mut rng = 0x229B_1845_u32;
-            let mut lp = 0.0_f32;
-            for (i, s) in out.iter_mut().enumerate() {
-                let u = i as f32 / len.max(1) as f32;
-                rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let white = (((rng >> 16) as f32) / 32_768.0) - 1.0;
-                lp = lp * 0.78 + white * 0.22;
-                let win = (u * std::f32::consts::PI).sin();
-                *s = (lp * win * 2_100.0) as i32;
-            }
-            for k in 0..7usize {
-                let start = ((k * 3_100 + 800) * RATE_SCALE).min(len.saturating_sub(1));
-                let dur = (780 * RATE_SCALE).min(len.saturating_sub(start));
-                let f0 = 960.0 + (k as f32) * 165.0;
-                let mut ph = 0.0_f32;
-                for j in 0..dur {
-                    let bu = j as f32 / dur.max(1) as f32;
-                    let hz = f0 * (1.0 + 0.55 * bu);
-                    ph += std::f32::consts::TAU * hz / RATE as f32;
-                    let env = (bu * std::f32::consts::PI).sin();
-                    out[start + j] += (ph.sin() * env * 2_400.0) as i32;
-                }
             }
         }
         Cue::MedicineReliefChime => {
@@ -2755,6 +2712,7 @@ pub(crate) struct LivingSoundscape {
     water: water::Listener,
     kitchen: kitchen::Listener,
     footfalls: foley::Footfalls,
+    wildlife: wildlife::Listener,
     last_atomic: Option<sandbox_world::routines::atomic::AtomicKind>,
     last_atomic_code: u8,
     last_media: Option<sandbox_world::routines::atomic::MediaChannel>,
@@ -2878,6 +2836,7 @@ fn estimate_cue_world_pos(
         | Cue::MokaPour
         | Cue::PanSizzle
         | Cue::CutleryClink
+        | Cue::Sip
         | Cue::MugSip
         | Cue::Typing
         | Cue::ClinicalPacket
@@ -3401,6 +3360,7 @@ pub(crate) struct RoomSample {
 pub(crate) struct DispatchSceneQueries<'w, 's> {
     camera_q: Query<'w, 's, &'static GlobalTransform, With<Camera3d>>,
     explorer: Query<'w, 's, &'static Transform, With<crate::ExplorerView>>,
+    wildlife: Query<'w, 's, (&'static WildlifeSource, &'static Transform)>,
     scene: Query<
         'w,
         's,
@@ -3629,7 +3589,9 @@ pub(crate) fn dispatch(
     let user = expedition
         .world
         .agent_fixture_use(expedition.world.active_protagonist_id());
-    explicit_spatial.extend(soundscape.water.listen(&expedition, user, now_s));
+    soundscape
+        .water
+        .listen(&expedition, user, now_s, &mut explicit_spatial);
     soundscape
         .bedding
         .listen(&expedition, &mut explicit_spatial);
@@ -3696,6 +3658,12 @@ pub(crate) fn dispatch(
         |_| crate::ground_rel(expedition.world.player(), expedition.render_origin),
         |root| root.translation.with_y(0.),
     ) + Vec3::Y * 1.55;
+    explicit_spatial.extend(soundscape.wildlife.listen(
+        &expedition,
+        now_s,
+        player,
+        &queries.wildlife,
+    ));
     let camera = queries.camera_q.single().ok();
     let (listener_right, listener_fwd) = camera.map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
         (gtf.right().as_vec3(), gtf.forward().as_vec3())
@@ -4357,6 +4325,8 @@ mod tests {
             Cue::MokaPour,
             Cue::PanSizzle,
             Cue::CutleryClink,
+            Cue::Sip,
+            Cue::Stoneware,
             Cue::MugSip,
             Cue::BrushTeeth,
             Cue::ToiletFlush,

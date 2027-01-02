@@ -26,7 +26,7 @@ impl Arrival {
     ) -> Self {
         let clear = task.map_or(u32::MAX, |action| {
             approach::fixture_ticks(from, at)
-                .saturating_add(u32::from(atomic_spec(action).duration_ticks))
+                .saturating_add(u32::from(atomic_spec(action).fixture_ticks()))
                 .saturating_add(1)
         });
         Self {

@@ -399,6 +399,7 @@ impl Ward {
         budget.allocated_large = budget.target_large.min(
             middle_quota + (budget.target_large.saturating_sub(middle_quota) * 435 + 500) / 1000,
         );
+        let clear = w.vacancy_survey();
         let mut checked_donors = FxHashMap::default();
         let mut donors = BTreeSet::new();
         let mut transfers = vec![];
@@ -450,12 +451,9 @@ impl Ward {
             dp[0] = Some((0, 0));
             for d in near {
                 if !*checked_donors.entry(d.lot.door).or_insert_with(|| {
-                    d.lot.footprint_tiles().all(|p| {
-                        w.atlas
-                            .elevation_at(p)
-                            .is_some_and(|height| w.site_tile(p, height).is_none())
-                            && w.farmsteads.as_ref().is_none_or(|a| a.tile(p).is_none())
-                    })
+                    d.lot
+                        .footprint_tiles()
+                        .all(|p| crate::region::RegionAtlas::contains(p) && clear(p))
                 }) {
                     continue;
                 }

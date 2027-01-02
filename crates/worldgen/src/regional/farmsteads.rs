@@ -300,18 +300,19 @@ fn select_frontage(atlas: &RegionAtlas, segment: CountyRoadSegment) -> Option<(P
     let roll = sample(atlas.seed(), salt, segment.from.x, segment.from.y);
     // Leave the county intersections clear for turning traffic and let
     // working compounds concentrate where the atlas supports agriculture.
+    // Cropland has the higher acceptance rate. Most segments need
+    // neither a cover survey nor a search for the owning road.
+    let chance = roll % 100;
+    if chance >= 45 {
+        return None;
+    }
     let fraction = 30 + ((roll >> 16) % 41) as i32;
     let access = Point::new(
         segment.from.x + dx * fraction / 100,
         segment.from.y + dy * fraction / 100,
     );
-    let ground = atlas.sample(access)?;
-    let likelihood = match ground.land_use {
-        LandUse::Cropland => 45,
-        LandUse::Pasture => 29,
-        _ => return None,
-    };
-    if roll % 100 >= likelihood || !atlas.county_road(access) {
+    let (cover, _) = atlas.farm_surface(access)?;
+    if (cover == LandUse::Pasture && chance >= 29) || !atlas.county_road(access) {
         return None;
     }
     let facing = u8::from(crosswise) + 2 * ((roll >> 8) & 1) as u8;
@@ -511,11 +512,7 @@ impl FarmParcel {
     }
 
     fn fits(&self, atlas: &RegionAtlas, reserved: &[Leg], county_roads: &[Leg]) -> bool {
-        let Some(grade) = atlas
-            .sample(self.site().yard)
-            .filter(|sample| matches!(sample.land_use, LandUse::Cropland | LandUse::Pasture))
-            .map(|sample| sample.elevation_m)
-        else {
+        let Some((_, grade)) = atlas.farm_surface(self.site().yard) else {
             return false;
         };
         // Accept the grade as a group only when the entire footprint is
@@ -537,9 +534,9 @@ impl FarmParcel {
         {
             let point = self.frame.world(local);
             if (!grade_clear
-                && !atlas.rural_cover(point).is_some_and(|(land_use, h)| {
-                    land_use != LandUse::Wetland && h.abs_diff(grade) <= 4
-                }))
+                && !atlas
+                    .farm_grade(point)
+                    .is_some_and(|h| h.abs_diff(grade) <= 4))
                 || reserved.iter().any(|leg| leg.covers(point))
                 || (county_reaches_yard
                     && local.y > 5

@@ -1,6 +1,6 @@
 //! Barn shells, working gates, and hog poses on the ordinary livestock plan.
 use super::{Surface, cladding::Cladding, *};
-use crate::Expedition;
+use crate::{Expedition, footfall_audio::WildlifeSource};
 use sandbox_world::{
     fauna::{AnimalActivity, AnimalSpecies},
     stock::{LivestockActivity, PastureSpecies},
@@ -966,6 +966,7 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
 }
 
 struct FaunaRenderItem {
+    source: WildlifeSource,
     id: u64,
     kind: FaunaKind,
     point: Point,
@@ -983,6 +984,7 @@ pub(crate) fn sync_fauna(
     materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut slots: Query<(
         &mut PooledFaunaSlot,
+        &mut WildlifeSource,
         &mut Mesh3d,
         &mut MeshMaterial3d<StandardMaterial>,
         &mut Transform,
@@ -1051,6 +1053,7 @@ pub(crate) fn sync_fauna(
                 LivestockActivity::Waiting => (0.0, 0.0, 1.0),
             };
             items.push(FaunaRenderItem {
+                source: WildlifeSource::Silent,
                 id: pose.id,
                 kind: FaunaKind::from_pasture(pose.species),
                 point: pose.at,
@@ -1074,6 +1077,7 @@ pub(crate) fn sync_fauna(
             AnimalActivity::Idle => (0.0, 0.0, 1.0),
         };
         items.push(FaunaRenderItem {
+            source: WildlifeSource::Agent(agent),
             id: u64::from(agent.id) | (1u64 << 62),
             kind: FaunaKind::Wildlife(agent.species),
             point: agent.pos,
@@ -1100,10 +1104,14 @@ pub(crate) fn sync_fauna(
         ..
     } = &mut *pool;
     species_counts.clear();
-    let origin = ground(exp.render_origin);
 
     let item_pose = |item: &FaunaRenderItem| {
-        let pos = ground(item.point) - origin + Vec3::Y * (FLOOR + item.bob_y);
+        let mut pos = ground_rel(item.point, exp.render_origin);
+        if matches!(item.kind, FaunaKind::Wildlife(_)) {
+            // Ground the mesh and the sound source together on sloping habitat.
+            pos.y = terrain_y(world, exp.render_origin, pos.x, pos.z);
+        }
+        pos.y += FLOOR + item.bob_y;
         let rot = face(item.facing) * Quat::from_rotation_x(item.pitch);
         Transform::from_translation(pos)
             .with_rotation(rot)
@@ -1111,11 +1119,13 @@ pub(crate) fn sync_fauna(
     };
 
     for (idx, &entity) in pool_slots.iter().enumerate() {
-        let Ok((mut slot, mut mesh3d, mut mat3d, mut transform, mut vis)) = slots.get_mut(entity)
+        let Ok((mut slot, mut source, mut mesh3d, mut mat3d, mut transform, mut vis)) =
+            slots.get_mut(entity)
         else {
             continue;
         };
         if let Some(item) = items.get(idx) {
+            source.set_if_neq(item.source);
             *species_counts.entry(item.kind).or_insert(0) += 1;
             if slot.kind != item.kind {
                 slot.kind = item.kind;
@@ -1135,6 +1145,7 @@ pub(crate) fn sync_fauna(
             }
             vis.set_if_neq(Visibility::Inherited);
         } else {
+            source.set_if_neq(WildlifeSource::Silent);
             vis.set_if_neq(Visibility::Hidden);
         }
     }
@@ -1149,6 +1160,7 @@ pub(crate) fn sync_fauna(
                 let entity = commands
                     .spawn((
                         PooledFaunaSlot { kind: item.kind },
+                        item.source,
                         Mesh3d(mesh),
                         MeshMaterial3d(mat),
                         item_pose(item),

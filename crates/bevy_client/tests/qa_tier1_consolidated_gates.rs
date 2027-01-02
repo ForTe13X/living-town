@@ -25,7 +25,15 @@ use sandbox_world::policy_simd::policy_simd_isa;
 use sandbox_world::ttn_simd::ttn_simd_isa;
 
 fn emit_t1_metric(name: &str, value: impl std::fmt::Display, unit: &str, pass: bool) {
-    println!("QA_T1_METRIC name={name} value={value} unit={unit} pass={pass}");
+    let row = format!("QA_T1_METRIC name={name} value={value} unit={unit} pass={pass}");
+    if std::env::var_os("SL_QA_WORKSPACE_METRICS").is_some() {
+        // Send just these rows through Cargo while libtest still captures
+        // ordinary test output and timings from debug builds.
+        use std::io::Write;
+        writeln!(std::io::stdout().lock(), "{row}").expect("write QA metric");
+    } else {
+        println!("{row}");
+    }
 }
 
 #[test]

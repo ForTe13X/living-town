@@ -5,11 +5,36 @@ use crate::{
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 
+// Test the tapered outlines in the floor plane. A distance between
+// ankles alone misses a crossing toe when the inside shoe swivels.
+fn separated(a: &[Vec3; 5], b: &[Vec3; 5]) -> bool {
+    [a, b].into_iter().any(|outline| {
+        (0..outline.len()).any(|i| {
+            let edge = outline[(i + 1) % outline.len()] - outline[i];
+            let axis = Vec3::Y.cross(edge);
+            let span = |foot: &[Vec3; 5]| {
+                let d = foot.map(|p| p.dot(axis));
+                (
+                    d.into_iter().fold(f32::INFINITY, f32::min),
+                    d.into_iter().fold(f32::NEG_INFINITY, f32::max),
+                )
+            };
+            let (lo, hi) = span(a);
+            let (left, right) = span(b);
+            hi < left || right < lo
+        })
+    })
+}
+
 #[test]
 fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
     let mut peak = 0_f32;
     let mut grip_error = 0_f32;
-    for seat in Eating::places() {
+    let chairs = Eating::places()
+        .into_iter()
+        .map(|seat| (seat, ActorPosture::SitTable));
+    let fixtures = BodyContact::washroom_seats().map(|seat| (seat, ActorPosture::UseToilet));
+    for (seat, posture) in chairs.chain(fixtures) {
         for height in [0.89, 1., 1.13] {
             for turn in [0., FRAC_PI_2, -FRAC_PI_2, PI] {
                 let across = Quat::from_rotation_y(seat.yaw) * Vec3::X;
@@ -22,7 +47,7 @@ fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
                     1.
                 };
                 let mut loaded: Option<[Vec3; 2]> = None;
-                let mut last_pad: Option<Vec3> = None;
+                let mut previous: Option<(Vec3, [Vec3; 2])> = None;
                 for i in 0..=80 {
                     let phase = i as f32 / 80.;
                     let mut pose = PlayerCc0Pose {
@@ -33,7 +58,7 @@ fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
                         contact: seat,
                         phase,
                         side,
-                        posture: ActorPosture::SitTable,
+                        posture,
                         meal: None,
                         media: false,
                     }
@@ -41,8 +66,18 @@ fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
 
                     let rotation = Quat::from_rotation_y(pose.root_yaw);
                     let mut supported = false;
-                    let boots = [false, true].map(|right| {
-                        let ([_, _, ankle], axes) = leg_chain(&pose, right);
+                    let feet = [false, true].map(|right| {
+                        let ([hip, knee, ankle], axes) = leg_chain(&pose, right);
+                        // Check both hands. The hand away from the grip
+                        // can cut straight through the rising thigh.
+                        let hand = rotation.inverse() * (pad(&pose, right) - pose.root_offset);
+                        let thigh = knee - hip;
+                        let t = ((hand - hip).dot(thigh) / thigh.length_squared()).clamp(0., 1.);
+                        let gap = hand.distance(hip.lerp(knee, t));
+                        assert!(gap > 0.07, "hand inside thigh at {seat:?}, {phase}: {gap}");
+                        if i == 80 {
+                            assert!(hand.distance(knee) < 0.18, "hand missed lap at {seat:?}");
+                        }
                         let sole = footing::sole(ankle * height, axes, right, height);
                         let bottom = sole
                             .into_iter()
@@ -51,8 +86,13 @@ fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
                             .unwrap();
                         assert!(bottom > -0.001, "buried {bottom} at {seat:?}, {phase}");
                         supported |= bottom < 0.001;
-                        pose.root_offset + rotation * ankle * height
+                        (pose.root_offset + rotation * ankle * height, sole)
                     });
+                    assert!(
+                        separated(&feet[0].1, &feet[1].1),
+                        "overlapping shoes at {phase}, {seat:?}, height={height}, turn={turn}"
+                    );
+                    let boots = feet.map(|(ankle, _)| ankle);
                     assert!(supported, "floating at {seat:?}, {phase}");
                     if let Some(rail) = seat.backrest {
                         let facing = Quat::from_rotation_y(seat.yaw);
@@ -67,13 +107,19 @@ fn seated_transfers_ground_both_shoes_before_lowering_the_hips() {
                         // A released hand travels with the turning body.
                         // A flip at the elbow used to send it back across
                         // the chair in one sample (1/80 of the transfer).
-                        if let Some(previous) = last_pad.replace(actual)
+                        if let Some((hand, feet)) = previous.replace((actual, boots))
                             && (SeatTransfer::RELEASE..BodyContact::SEAT_LANDING).contains(&phase)
                         {
                             assert!(
-                                actual.distance(previous) < 0.15,
+                                actual.distance(hand) < 0.15,
                                 "hand jumped after release at {phase}, {seat:?}"
                             );
+                            for (boot, last) in boots.into_iter().zip(feet) {
+                                assert!(
+                                    boot.distance(last) < 0.17,
+                                    "shoe jumped in turn at {phase}, {seat:?}"
+                                );
+                            }
                         }
                         // The pelvis cannot cross the back on the way
                         // into or out of a dining chair.

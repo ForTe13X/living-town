@@ -420,6 +420,77 @@ def _fringe(template, style, lod, head):
     }, faces.ravel()
 
 
+# Atlas gap between the hem of the fitted scalp and the first sculpted lock.
+NAPE_ROOT = 0.125
+
+
+def _nape(fields, count, fan, lod):
+    """Grow a backing from the skull into a broad fall of loose locks.
+
+    The card tips set both the spread and length. A braid or tied tail
+    is narrow below the occiput and should keep the sides of the neck bare.
+    """
+    points = fields["POSITION"]
+    loose = points[count:].astype(float)
+    tail = loose[(loose[:, 1] < 1.536) & (loose[:, 2] < -0.024)]
+    if not len(tail):
+        return None
+    left, right = np.quantile(tail[:, 0], (0.1, 0.9))
+    if min(-left, right) < 0.04:
+        return None
+    # Sample the same profile on both rigs. The last row sits inside
+    # the wispy tips, leaving the silhouette to the authored locks.
+    # Decimation removes many intermediate rows. Measure from the end
+    # of the cut rather than weighting levels by surviving vertex counts.
+    tip = min(1.49, tail[:, 1].min() + 0.032)
+    steps = math.ceil((1.545 - tip) / (0.042, 0.060)[lod])
+    levels = np.r_[[1.700, 1.665, 1.623, 1.584], np.linspace(1.545, tip, steps + 1)]
+    s = np.linspace(-1., 1., (13, 9)[lod])
+    released = _smooth((1.608 - levels[:, None]) / 0.11)
+    angle = s * (1.1 - released * 0.18)
+    # A slight bias follows the side of the part. Fade that out at the ends.
+    bias = np.clip((left + right) * 3, -0.09, 0.09)
+    angle += (1 - s * s) * released * bias
+    axis = np.stack([np.sin(angle), np.zeros_like(angle), -np.cos(angle)], axis=2)
+    origins = np.zeros_like(axis)
+    origins[:, :, 1] = levels[:, None]
+    origins[:, :, 2] = 0.026
+    skull = _outer_radius(points[fan].astype(float), origins.reshape(-1, 3),
+                           axis.reshape(-1, 3), closed=False).reshape(angle.shape)
+    locks = loose[loose[:, 2] < 0]
+    radius = np.hypot(locks[:, 0], locks[:, 2] - 0.026)
+    w = np.exp(-0.5 * ((levels[:, None] - locks[:, 1]) / 0.025)**2)
+    behind = (w @ radius) / w.sum(1) - 0.009
+    # Start below the upper shell and emerge under the free lengths.
+    rise = _smooth((1.700 - levels[:, None]) / 0.085)
+    distance = np.maximum(skull + 0.005 * rise - 0.002, behind[:, None])
+    wave = np.sin(4.8 * s + bias * 14) + 0.7 * np.sin(12 * s)
+    surface = origins + axis * (distance + 0.0018 * rise * wave)[:, :, None]
+    taper = _smooth((1.575 - levels[:, None]) / (1.575 - tip))
+    surface[:, :, 1] += taper * (0.007 * wave + 0.012 * s * s)
+
+    along = np.gradient(surface, axis=1)
+    down = np.gradient(surface, axis=0)
+    normals = _unit(np.cross(along, down))
+    directions = _unit(along)
+    uv = np.empty((*angle.shape, 2))
+    uv[:, :, 0] = 0.50 + 0.43 * s
+    uv[:, :, 1] = np.linspace(NAPE_ROOT, 0.56, len(levels))[:, None]
+    uv[-1, :, 1] = 0.82
+    grid = np.arange(angle.size).reshape(angle.shape)
+    a = grid[:-1, :-1].ravel()
+    b = a + len(s)
+    triangles = np.column_stack([a, a + 1, b, b, a + 1, b + 1])
+    # Inherit the actual skinning palette of the nearest lock. The far
+    # skeleton, for example, has only one neck joint.
+    p = surface.reshape(-1, 3)
+    donor = count + np.argmin(np.sum((p[:, None] - loose)**2, axis=2), axis=1)
+    layer = {k: data[donor] for k, data in fields.items()}
+    layer.update(POSITION=p, NORMAL=normals.reshape(-1, 3), TEXCOORD_0=uv.reshape(-1, 2),
+                 TANGENT=np.column_stack([directions.reshape(-1, 3), np.ones(len(p))]))
+    return layer, triangles.ravel()
+
+
 def fit_hair(fields, indices, template, style, lod, head):
     """Keep authored locks on long cuts and fit short curls to the new shell."""
     base, fan = template
@@ -430,8 +501,16 @@ def fit_hair(fields, indices, template, style, lod, head):
         raise ValueError("Expected a separate head-bound base in the v3 hair atlas")
     # Refit only the authored strands. Rebuild the procedural edge so
     # changes in the head or style never leave duplicate cards behind.
-    fringe_root = fields["TEXCOORD_0"][:, 1] == FRINGE_ROOT
-    keep &= ~fringe_root[tris].any(axis=1)
+    v = fields["TEXCOORD_0"][:, 1]
+    generated = (v == FRINGE_ROOT) | (v == NAPE_ROOT)
+    # Each new strip is a separate component. Follow it to its free ends
+    # even after vertex remapping or a change to the number of rows.
+    while True:
+        patch = generated[tris].any(axis=1)
+        if generated[tris[patch]].all():
+            break
+        generated[tris[patch]] = True
+    keep &= ~patch
     if coiled_style(style):
         base, fan = _coils(template, lod, "tapered" in style, style.endswith("_v1"))
         keep[:] = False
@@ -450,8 +529,13 @@ def fit_hair(fields, indices, template, style, lod, head):
         fitted[name] = np.concatenate([patch, data[strands]])
     _settle_cards(fitted, count, fan)
     faces = np.concatenate([fan.ravel(), remap.ravel() + count])
+    patches = []
     if not coiled_style(style) and "buzz_crop" not in style:
-        edge, edge_faces = _fringe(template, style, lod, head)
+        patches.append(_fringe(template, style, lod, head))
+        nape = _nape(fitted, count, fan, lod)
+        if nape is not None:
+            patches.append(nape)
+    for edge, edge_faces in patches:
         faces = np.concatenate([faces, edge_faces + len(fitted["POSITION"])])
         for name, data in fitted.items():
             extra = edge.get(name)

@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn seeded_metro_surveys_follow_exact_streamed_roads_between_distinct_forms() {
         for seed in [42, 731, 20_261_117] {
-            let world = RegionalWorld::new(seed).unwrap();
+            let world = crate::surveys::current(seed);
             let route = metro_survey(&world).expect("metro survey");
             assert_eq!(metro_survey(&world), Some(route.clone()));
             let metro = world

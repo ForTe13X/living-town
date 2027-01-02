@@ -1745,7 +1745,7 @@ mod tests {
     #[test]
     fn live_v300_passage_topology_audit_passes_across_seeds_42_573114_and_99173() {
         for seed in [42_u64, 573_114, 99_173] {
-            let world = RegionalWorld::new_v2(seed).expect("v300 world");
+            let world = crate::surveys::version(seed, crate::PCG_V2_REGION_GENERATOR_VERSION);
             let report = PassageTopologyAudit::audit_default(&world);
             println!(
                 "[passage_audit] seed={seed} buildings={} families={} curb={:.1}% entry={:.1}% corr={:.1}% multi={:.1}% door_viol={} passed={}",

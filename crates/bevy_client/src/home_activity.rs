@@ -165,10 +165,15 @@ impl PlayerAction {
 pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
     match kind {
         AtomicKind::WakeUp if changed => Some(Cue::AlarmChime),
-        AtomicKind::UseToilet if changed => Some(Cue::ToiletFlush),
-        // Running water and a shower change require an actual live claim.
-        AtomicKind::TakeShower | AtomicKind::WashHands | AtomicKind::WashGarment => None,
-        AtomicKind::BrushTeeth => Some(Cue::BrushTeeth),
+        // Taps and scrub contacts follow the working claim. A toilet
+        // flushes and a drink sounds only when the service completes.
+        AtomicKind::UseToilet
+        | AtomicKind::TakeShower
+        | AtomicKind::WashHands
+        | AtomicKind::WashGarment
+        | AtomicKind::BrushTeeth
+        | AtomicKind::DrinkTea
+        | AtomicKind::DrinkWater => None,
         AtomicKind::MakeCoffeeElectric => Some(Cue::CoffeeBrew),
         AtomicKind::MakeCoffeeMokaPot => Some(Cue::MokaPour),
         // Follow the hands and vessel only while the actor holds the station.
@@ -181,7 +186,6 @@ pub(crate) fn atomic_to_cue(kind: AtomicKind, changed: bool) -> Option<Cue> {
         AtomicKind::EatMeal
         | AtomicKind::LunchBreak
         | AtomicKind::LeisureActivity(LeisureActivity::Restaurants) => Some(Cue::CutleryClink),
-        AtomicKind::DrinkTea | AtomicKind::DrinkWater => Some(Cue::MugSip),
         AtomicKind::WorkShift | AtomicKind::ClockIn | AtomicKind::ClockOut => Some(Cue::Typing),
         AtomicKind::LeisureActivity(LeisureActivity::Gaming) => Some(Cue::HandheldBlip),
         AtomicKind::LeisureActivity(LeisureActivity::Reading) => Some(Cue::PageTurn),
@@ -355,11 +359,18 @@ mod tests {
         for code in ac::SEEK_MEDICAL..=ac::COOK_STOVE {
             assert!(atomic_code_to_kind(code).is_some(), "missing action {code}");
         }
-        for code in [ac::TAKE_SHOWER, ac::WASH_HANDS, ac::DO_LAUNDRY] {
+        for code in [
+            ac::USE_TOILET,
+            ac::TAKE_SHOWER,
+            ac::WASH_HANDS,
+            ac::DO_LAUNDRY,
+            ac::BRUSH_TEETH,
+            ac::DRINK_TEA,
+            ac::DRINK_WATER,
+        ] {
             assert_eq!(PlayerAction::from_code(code).cue(true), None);
         }
         for (code, cue) in [
-            (ac::BRUSH_TEETH, Cue::BrushTeeth),
             (ac::CLEAN_RESTROOM, Cue::ClothRustle),
             (ac::REPAIR_UTILITY, Cue::WoodShelf),
             (ac::COOK_STOVE, Cue::PanSizzle),

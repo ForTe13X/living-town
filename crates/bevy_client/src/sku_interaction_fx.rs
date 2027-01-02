@@ -554,7 +554,11 @@ pub const fn sku_fx_for_item(
             let mut b = archetype_base_profile(SkuFxArchetype::ColdDrinkFizzPour);
             b.cold_chain = cold_chain || matches!(item, I::Milk | I::OrangeJuice | I::CraftSoda);
             b.cue = if matches!(verb, V::ConsumeDrink) && !matches!(item, I::CraftSoda) {
-                Cue::MugSip
+                if matches!(item, I::Tea | I::EarthenwareJug) {
+                    Cue::MugSip
+                } else {
+                    Cue::Sip
+                }
             } else {
                 Cue::BottleFizzPour
             };
@@ -1116,6 +1120,12 @@ fn build_crossed_vapor_quad_mesh() -> Mesh {
 }
 
 fn resolve_event_profile(ev: SkuInteractionEvent, rain: bool) -> SkuFxProfile {
+    if ev.verb == InteractionVerb::Flush {
+        return SkuFxProfile {
+            cue: Cue::ToiletFlush,
+            ..archetype_base_profile(SkuFxArchetype::SoapLatherHygiene)
+        };
+    }
     if let Some(item) = ev.item {
         sku_fx_for_item(item, ev.verb, false, rain)
     } else {
@@ -1301,7 +1311,8 @@ fn drain_and_dispatch_sku_fx(
             ev.pos,
             &mut grounding_local.scratch,
         );
-        let actor_pos = if rebased_this_frame {
+        // The lever and tank stay at the claimed address as the operator walks away.
+        let actor_pos = if rebased_this_frame || ev.verb == InteractionVerb::Flush {
             fallback_pos
         } else {
             actor_links
@@ -1574,6 +1585,7 @@ mod tests {
                     p.cue,
                     Cue::BottleFizzPour
                         | Cue::PanSizzle
+                        | Cue::Sip
                         | Cue::MugSip
                         | Cue::SwitchClickHum
                         | Cue::BrushTeeth
@@ -1597,6 +1609,17 @@ mod tests {
         assert_eq!(umb_rain.prop, Some(UnifiedPropKind::UmbrellaCanopy));
         assert_eq!(umb_rain.burst, VfxBurstKind::UmbrellaRainDeflect);
         assert_eq!(umb_rain.cue, Cue::UmbrellaOpenSnap);
+
+        for (item, cue) in [
+            (ItemKind::Tea, Cue::MugSip),
+            (ItemKind::Milk, Cue::Sip),
+            (ItemKind::WaterMeasure, Cue::Sip),
+        ] {
+            assert_eq!(
+                sku_fx_for_item(item, InteractionVerb::ConsumeDrink, false, false).cue,
+                cue
+            );
+        }
 
         let cold_fish = sku_fx_for_item(ItemKind::FishFillet, InteractionVerb::Pickup, true, false);
         assert_eq!(cold_fish.burst, VfxBurstKind::ColdChainMist);
@@ -1674,6 +1697,13 @@ mod tests {
             ..event
         };
         w.push_interaction_fx(ticket);
+        w.push_interaction_fx(SkuInteractionEvent {
+            verb: InteractionVerb::Flush,
+            item: None,
+            hs_family: None,
+            settled_service: true,
+            ..event
+        });
         app.insert_resource(Expedition::test_instance(w));
         app.update();
         assert!(
@@ -1687,7 +1717,13 @@ mod tests {
             0
         );
         let cues = app.world().resource::<Messages<SpatialInteractionCue>>();
-        assert_eq!(cues.len(), 4);
+        assert_eq!(cues.len(), 5);
+        assert_eq!(
+            cues.iter_current_update_messages()
+                .filter(|e| e.cue == Cue::ToiletFlush)
+                .count(),
+            1
+        );
         let mut levels = [0; 3];
         for e in cues.iter_current_update_messages() {
             let dy = e.world_pos.y - 1.12;
@@ -1697,7 +1733,7 @@ mod tests {
             let expected = if level == 0. { 1. } else { 0.12589254 };
             assert!((e.transmission - expected).abs() < 1e-5);
         }
-        assert_eq!(levels, [1, 2, 1]);
+        assert_eq!(levels, [1, 3, 1]);
         assert!(
             cues.iter_current_update_messages()
                 .any(|s| s.cue == Cue::BankPaper)

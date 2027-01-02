@@ -218,9 +218,35 @@ fn a_real_basin_draws_only_soap_after_the_last_minute_of_a_valid_claim() {
     assert_eq!(start(&mut w, id), Err(ActionRejectReason::Unavailable));
     w.start_agent_atomic(id, AtomicKind::UseToilet)
         .expect("use installed stall");
-    for _ in 0..3 {
+    let work = atomic_spec(AtomicKind::UseToilet);
+    let occupied = w.agent_fixture_use(id).expect("reserved stall").total_ticks;
+    assert_eq!(occupied, work.duration_ticks + 2);
+    for elapsed in 0..occupied {
+        let active = w
+            .agent_routine(id)
+            .and_then(|r| r.active_atomic.as_ref())
+            .expect("still occupied");
+        if elapsed == 0 {
+            // A restored pre-transfer action has work on every remaining tick.
+            let mut legacy = active.clone();
+            legacy.total_ticks = work.duration_ticks;
+            for tick in 1..=work.duration_ticks {
+                legacy.remaining_ticks = tick;
+                assert!(work.working_tick(&legacy));
+            }
+        }
+        assert_eq!(
+            work.working_tick(active),
+            (1..occupied - 1).contains(&elapsed)
+        );
         w.step_agent_routine_tick(id);
     }
+    let flushes: Vec<_> = w
+        .drain_interaction_fx()
+        .filter(|e| e.verb == InteractionVerb::Flush)
+        .map(|e| (e.actor, e.pos, e.settled_service, e.item))
+        .collect();
+    assert_eq!(flushes, [(id, at, true, None)]);
     assert_eq!(w.venue_toiletry_units(site), (8, 12));
     assert!(
         !w.ai_affordances()
@@ -245,6 +271,8 @@ fn a_real_basin_draws_only_soap_after_the_last_minute_of_a_valid_claim() {
         .register(AffordanceKind::Vanity, at, site, false, true, 85, 1);
     for trial in 0..4 {
         start(&mut w, id).expect("new use");
+        let session = w.agent_fixture_use(id).expect("active wash");
+        assert!(w.can_lather(session));
         assert!(start(&mut w, other).is_err());
         assert_eq!(
             w.fixture_users(site, at)
@@ -281,6 +309,21 @@ fn a_real_basin_draws_only_soap_after_the_last_minute_of_a_valid_claim() {
         w.agents.get_kinematic_mut(id).expect("visitor").level = at.level;
         w.set_district_water(None, true);
     }
+    w.economy
+        .toiletry_stocks
+        .get_mut(&site)
+        .expect("stock")
+        .soap_uses = 0;
+    start(&mut w, id).expect("water only");
+    let session = w.agent_fixture_use(id).expect("basin");
+    assert!(!w.can_lather(session));
+    w.economy
+        .spoilage
+        .seed_site_item(site, ItemKind::Soap, 1, false);
+    assert!(w.can_lather(session));
+    assert_eq!(w.venue_toiletry_units(site).1, 0);
+    assert_eq!(w.economy.spoilage.site_qty(site, ItemKind::Soap), 1);
+    assert!(w.abort_agent_atomic(id, true));
     w.set_district_water(None, false);
     w.agents.add_bag_item(id, ItemKind::WaterMeasure, 1);
     assert!(start(&mut w, id).is_err());

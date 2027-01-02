@@ -151,6 +151,31 @@ impl RegionAtlas {
         self.land_at(point).is_some_and(|g| g.is_dry())
     }
 
+    /// A frontage needs the crop or pasture even on a road. Omit the
+    /// road class and cliff test, which affect the terrain material only.
+    pub(crate) fn farm_surface(&self, point: Point) -> Option<(LandUse, u16)> {
+        let ground = self.land_at(point)?;
+        let c = ground.cover(ground.settlement());
+        matches!(c.land_use, LandUse::Cropland | LandUse::Pasture)
+            .then_some((c.land_use, c.elevation_m))
+    }
+
+    /// Only grade and wetland exclusion matter under a stamped farm.
+    /// Outside the banks and floodplain, the original countryside and
+    /// v300 climate models cannot assign wetlands. Other models and
+    /// marginal ground still use their full cover rules.
+    pub(crate) fn farm_grade(&self, point: Point) -> Option<u16> {
+        let ground = self.land_at(point)?;
+        if ground.settlement().is_some() {
+            return None;
+        }
+        if !self.is_macro_v2() && ground.is_dry() {
+            return Some(ground.elevation_m());
+        }
+        let c = ground.cover(None);
+        (c.land_use != LandUse::Wetland).then_some(c.elevation_m)
+    }
+
     /// Pasture or cropland, clear of roads, water, floodplains and settlements.
     pub(crate) fn sample_pasture_elevation(&self, point: Point) -> Option<u16> {
         let site = self.land_at(point)?;
@@ -174,9 +199,28 @@ impl RegionAtlas {
             || self.lakes.iter().any(|lake| lake.may_affect_grade(lo, hi))
             || bins_between(lo, hi, 0).any(|i| {
                 let bin = &self.bins[i];
-                !bin.settlements.is_empty()
-                    || !bin.rivers.is_empty()
-                    || !bin.inland_bodies.is_empty()
+                !bin.inland_bodies.is_empty()
+                    || bin.settlements.iter().any(|&id| {
+                        let town = self.settlements[id];
+                        let nearest = Point::new(
+                            town.center.x.clamp(lo.x, hi.x),
+                            town.center.y.clamp(lo.y, hi.y),
+                        );
+                        distance_squared(nearest, town.center) <= i64::from(town.radius).pow(2)
+                    })
+                    || bin.rivers.iter().any(|&id| {
+                        // Include both the floodplain and the entire incised valley.
+                        let r = self.rivers[id];
+                        let margin = self
+                            .river_reaches_v2
+                            .get(id)
+                            .map_or(hydrology::FLOOD_MARGIN, |reach| reach.floodplain_margin_m);
+                        let pad = (r.half_width_metres() + margin).max(16) + 4;
+                        lo.x <= r.from.x.max(r.to.x) + pad
+                            && hi.x >= r.from.x.min(r.to.x) - pad
+                            && lo.y <= r.from.y.max(r.to.y) + pad
+                            && hi.y >= r.from.y.min(r.to.y) - pad
+                    })
             })
         {
             return None;
@@ -487,6 +531,19 @@ mod tests {
                     atlas.rural_cover(p),
                     rural.map(|s| (s.land_use, s.elevation_m)),
                     "{seed} {p:?}"
+                );
+                assert_eq!(
+                    atlas.farm_surface(p),
+                    land.filter(|s| matches!(s.land_use, LandUse::Pasture | LandUse::Cropland))
+                        .map(|s| (s.land_use, s.elevation_m)),
+                    "field at {p:?} {seed}"
+                );
+                assert_eq!(
+                    atlas.farm_grade(p),
+                    rural
+                        .filter(|s| s.land_use != LandUse::Wetland)
+                        .map(|s| s.elevation_m),
+                    "grade at {p:?} {seed}"
                 );
                 assert_eq!(
                     atlas.sample_pasture_elevation(p),

@@ -666,7 +666,8 @@ impl MotelAtlas {
             {
                 continue;
             }
-            let Some(grade) = vacant(w, entrance, allowed, false) else {
+            let clear = w.vacancy_survey();
+            let Some(grade) = vacant(&clear, w, entrance, allowed, false) else {
                 continue;
             };
             // The building plate sits on one natural elevation, with no imported fill.
@@ -677,14 +678,14 @@ impl MotelAtlas {
                 Point::new(hi.x - 1, hi.y - 1),
             ]
             .into_iter()
-            .all(|p| vacant(w, p, allowed, false) == Some(grade))
+            .all(|p| vacant(&clear, w, p, allowed, false) == Some(grade))
             {
                 continue;
             }
             let lanes = LANES.into_iter().enumerate().all(|(i, x)| {
                 let mut h = heights[i];
                 (shoulders[i] + 1..=apron_depth).all(|z| {
-                    let Some(n) = vacant(w, at(x, z), allowed, true) else {
+                    let Some(n) = vacant(&clear, w, at(x, z), allowed, true) else {
                         return false;
                     };
                     let ok = n.abs_diff(h) <= 1;
@@ -695,7 +696,7 @@ impl MotelAtlas {
             if !lanes
                 || !points(court)
                     .chain(points(parcel))
-                    .all(|p| vacant(w, p, allowed, false) == Some(grade))
+                    .all(|p| vacant(&clear, w, p, allowed, false) == Some(grade))
             {
                 continue;
             }
@@ -830,13 +831,15 @@ fn road_level(w: &RegionalWorld, p: Point, allowed: Option<u32>) -> Option<u16> 
     }
     Some(height)
 }
-fn vacant(w: &RegionalWorld, p: Point, allowed: Option<u32>, crossing: bool) -> Option<u16> {
+fn vacant(
+    clear: &impl Fn(Point) -> bool,
+    w: &RegionalWorld,
+    p: Point,
+    allowed: Option<u32>,
+    crossing: bool,
+) -> Option<u16> {
     let s = w.atlas.sample(p)?;
-    if s.settlement.is_some_and(|a| Some(a.id) != allowed)
-        || s.water
-        || w.site_tile(p, s.elevation_m).is_some()
-        || w.farmsteads.as_ref().is_some_and(|f| f.tile(p).is_some())
-    {
+    if s.settlement.is_some_and(|a| Some(a.id) != allowed) || s.water || !clear(p) {
         return None;
     }
     let t = w.compose(p, s, None);

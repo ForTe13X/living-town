@@ -26,9 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use flate2::{
-    Compress, Compression, FlushCompress, Status, read::DeflateDecoder, write::DeflateEncoder,
-};
+use flate2::{Compress, Compression, FlushCompress, Status, read::DeflateDecoder};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
@@ -2423,7 +2421,8 @@ fn encode_shard_slsave01(
     };
     let global_raw = serde_json::to_vec(&meta)?;
     let global_hash = *blake3::hash(&global_raw).as_bytes();
-    let global_compressed = deflate_fast(&global_raw)?;
+    let mut global_compressed = Vec::with_capacity(global_raw.len() + 5);
+    append_deflate(&mut None, &global_raw, &mut global_compressed)?;
 
     // Partition alive residents into deterministic sorted `16x16` spatial chunk blocks
     // with zero BTreeMap/per-block Vec heap churn (matching `save_binary.rs`).
@@ -2438,7 +2437,7 @@ fn encode_shard_slsave01(
     }
     agent_entries.sort_unstable_by_key(|&(bx, by, _)| (bx, by));
 
-    let mut block_spans: Vec<((i32, i32), usize, usize)> = Vec::new();
+    let mut block_spans: Vec<((i32, i32), usize, usize)> = Vec::with_capacity(agent_entries.len());
     let mut cursor = 0_usize;
     while cursor < agent_entries.len() {
         let (bx, by, _) = agent_entries[cursor];
@@ -2456,51 +2455,51 @@ fn encode_shard_slsave01(
         return Err(SaveError::Binary("shard chunk count exceeds cap".into()));
     }
 
-    let scratch = || {
-        (
-            None::<Compress>,
-            Vec::with_capacity(2048),
-            Vec::with_capacity(2048),
-        )
-    };
-    let encode_batch =
-        |(comp_opt, raw_buf, comp_buf): &mut (Option<Compress>, Vec<u8>, Vec<u8>),
-         span_chunk: &[((i32, i32), usize, usize)]|
-         -> Result<Vec<u8>, SaveError> {
-            let mut batch = Vec::with_capacity(span_chunk.len() * 256);
-            let mut rec = [0_u8; PACKED_RESIDENT_RECORD_BYTES];
-            for &((bx, by), start, end) in span_chunk {
-                let count = end - start;
-                let uncompressed_len = count * PACKED_RESIDENT_RECORD_BYTES;
-                if uncompressed_len > MAX_BLOCK_UNCOMPRESSED_BYTES {
-                    return Err(SaveError::Binary(
-                        "shard 16x16 block exceeds MAX_BLOCK_UNCOMPRESSED_BYTES".into(),
-                    ));
-                }
-                raw_buf.clear();
-                raw_buf.reserve(uncompressed_len);
-                for &(_, _, slot) in &agent_entries[start..end] {
-                    let i = slot as usize;
-                    let k = &shard.agents.kinematics[i];
-                    let w = &shard.agents.warm[i];
-                    let n = &shard.agents.needs[i];
-                    let c = shard.agents.conditions[i];
-                    let p = shard.profiles.get(i).copied().unwrap_or_default();
-                    pack_resident_record(&mut rec, slot, k, w, n, c, &p);
-                    raw_buf.extend_from_slice(&rec);
-                }
-                let chunk_blake3 = *blake3::hash(raw_buf).as_bytes();
-                compress_deflate_into(comp_opt, raw_buf, comp_buf)?;
-                batch.extend_from_slice(&bx.to_le_bytes());
-                batch.extend_from_slice(&by.to_le_bytes());
-                batch.extend_from_slice(&(count as u32).to_le_bytes());
-                batch.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
-                batch.extend_from_slice(&(comp_buf.len() as u32).to_le_bytes());
-                batch.extend_from_slice(&chunk_blake3);
-                batch.extend_from_slice(comp_buf);
+    let scratch = || (None::<Compress>, Vec::<u8>::with_capacity(2048));
+    let encode_batch = |(comp_opt, raw_buf): &mut (Option<Compress>, Vec<u8>),
+                        span_chunk: &[((i32, i32), usize, usize)]|
+     -> Result<Vec<u8>, SaveError> {
+        // Adjacent spans refer to consecutive slots in the sorted entry list.
+        // Reserve for a 52-byte header and a stored stream per spatial block.
+        let residents = span_chunk.last().map_or(0, |s| s.2 - span_chunk[0].1);
+        let mut batch =
+            Vec::with_capacity(span_chunk.len() * 57 + residents * PACKED_RESIDENT_RECORD_BYTES);
+        let mut rec = [0_u8; PACKED_RESIDENT_RECORD_BYTES];
+        for &((bx, by), start, end) in span_chunk {
+            let count = end - start;
+            let uncompressed_len = count * PACKED_RESIDENT_RECORD_BYTES;
+            if uncompressed_len > MAX_BLOCK_UNCOMPRESSED_BYTES {
+                return Err(SaveError::Binary(
+                    "shard 16x16 block exceeds MAX_BLOCK_UNCOMPRESSED_BYTES".into(),
+                ));
             }
-            Ok(batch)
-        };
+            raw_buf.clear();
+            raw_buf.reserve(uncompressed_len);
+            for &(_, _, slot) in &agent_entries[start..end] {
+                let i = slot as usize;
+                let k = &shard.agents.kinematics[i];
+                let w = &shard.agents.warm[i];
+                let n = &shard.agents.needs[i];
+                let c = shard.agents.conditions[i];
+                let p = shard.profiles.get(i).copied().unwrap_or_default();
+                pack_resident_record(&mut rec, slot, k, w, n, c, &p);
+                raw_buf.extend_from_slice(&rec);
+            }
+            let chunk_blake3 = *blake3::hash(raw_buf).as_bytes();
+            batch.extend_from_slice(&bx.to_le_bytes());
+            batch.extend_from_slice(&by.to_le_bytes());
+            batch.extend_from_slice(&(count as u32).to_le_bytes());
+            batch.extend_from_slice(&(uncompressed_len as u32).to_le_bytes());
+            let length_offset = batch.len();
+            batch.extend_from_slice(&0u32.to_le_bytes());
+            batch.extend_from_slice(&chunk_blake3);
+            let payload = batch.len();
+            append_deflate(comp_opt, raw_buf, &mut batch)?;
+            let size = (batch.len() - payload) as u32;
+            batch[length_offset..length_offset + 4].copy_from_slice(&size.to_le_bytes());
+        }
+        Ok(batch)
+    };
 
     let batch_bufs: Vec<Vec<u8>> = if block_spans.len() > 256 {
         block_spans
@@ -2866,16 +2865,17 @@ fn unpack_resident_record(
     Ok((slot, k, w, n, c, prof))
 }
 
-fn compress_deflate_into(
+/// Append one independent raw DEFLATE stream. Each spatial block can
+/// still be inflated on its own, including in a mixed-version bundle.
+fn append_deflate(
     comp_opt: &mut Option<Compress>,
     raw: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), SaveError> {
-    out.clear();
-    // Small sparse chunk blocks (< 512 B) pay more CPU zeroing miniz_oxide's 64 KiB LZ77
-    // dictionary than the ~90 B saved. Emit a standard RFC-1951 stored deflate block directly
-    // (100% compliant RFC-1951 stream decoded natively by `DeflateDecoder`).
-    if raw.len() < 512 {
+    // Setting up a 64 KiB dictionary costs more than it saves on
+    // sparse blocks. A stored block adds five bytes and needs no scratch.
+    const STORE_BELOW: usize = 4096;
+    if raw.len() < STORE_BELOW {
         let len = raw.len() as u16;
         out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
         out.extend_from_slice(&len.to_le_bytes());
@@ -2903,14 +2903,6 @@ fn compress_deflate_into(
             }
         }
     }
-}
-
-fn deflate_fast(raw: &[u8]) -> Result<Vec<u8>, SaveError> {
-    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 32), Compression::fast());
-    enc.write_all(raw)
-        .map_err(|e| SaveError::Binary(format!("deflate encode error: {e}")))?;
-    enc.finish()
-        .map_err(|e| SaveError::Binary(format!("deflate finish error: {e}")))
 }
 
 fn inflate_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, SaveError> {
@@ -3140,6 +3132,26 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, SaveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_and_dense_blocks_can_be_read_independently_in_any_order() -> Result<(), SaveError> {
+        let mut comp = None;
+        let mut batch = vec![0x7b; 80];
+        let mut sections = Vec::new();
+        for slots in [1, 40, 41, 900, 2, 1_024] {
+            let raw = (0..slots * PACKED_RESIDENT_RECORD_BYTES)
+                .map(|i| splitmix64(i as u64) as u8)
+                .collect::<Vec<_>>();
+            let start = batch.len();
+            append_deflate(&mut comp, &raw, &mut batch)?;
+            sections.push((start..batch.len(), raw));
+        }
+        assert_eq!(batch[..80], [0x7b; 80]);
+        for (span, raw) in sections.into_iter().rev() {
+            assert_eq!(inflate_exact(&batch[span], raw.len())?, raw);
+        }
+        Ok(())
+    }
 
     #[test]
     fn p7_merkle_sharded_102k_migration_continuity_and_slshrd01_bit_identity() {

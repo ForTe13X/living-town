@@ -31,6 +31,35 @@ fn blade_motion(dist: f32, bend: f32, rise: f32, gust: f32, snow_m: f32) -> vec4
     return vec4<f32>(lean, -settle_drop, lean * 0.72, fade);
 }
 
+// The local vertical coordinate is clearance above the grade below the
+// blade, not its height above a distant flat plane. Rolling from heel to
+// toe shortens the loaded part of the sole on either sign of a slope.
+fn shoe_load(soil: vec3<f32>, heel: vec4<f32>, ball: vec4<f32>) -> vec3<f32> {
+    let axis = ball.xz - heel.xz;
+    let t = clamp(dot(soil.xz - heel.xz, axis) / max(dot(axis, axis), 0.00001), 0., 1.);
+    let shoe = mix(heel.xyz, ball.xyz, t);
+    let gap = shoe.y - soil.y;
+    let d = soil.xz - shoe.xz;
+    let r2 = dot(d, d);
+    let edge = 1.0 - smoothstep(0.0016, 0.0784, r2);
+    let touch = smoothstep(-0.21, -0.065, gap) * (1.0 - smoothstep(0.024, 0.15, gap));
+    let weight = heel.w * edge * edge * touch;
+    return vec3<f32>(d * inverseSqrt(r2 + 0.004), 1.0) * weight;
+}
+
+// Each shoe may overlap the print it left behind. Blend directions but
+// use the strongest compression, so an overlap never doubles the load.
+fn flatten_blade(motion: vec4<f32>, rise: f32, a: vec3<f32>, b: vec3<f32>,
+                 c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+    let amount = max(max(a.z, b.z), max(c.z, d.z));
+    let sum = a + b + c + d;
+    let away = sum.xy / max(0.00001, sum.z);
+    let exposed = max(0., abs(rise) + motion.y);
+    let lean = mix(motion.xz, away * min(0.15, exposed * 0.68), amount);
+    let drop = motion.y - 0.91 * exposed * amount;
+    return vec4<f32>(lean.x, drop, lean.y, mix(motion.w, 1., amount));
+}
+
 fn pcg_u32(v: u32) -> u32 {
     let state = v * 747796405u + 2891336453u;
     let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;

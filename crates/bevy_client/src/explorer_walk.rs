@@ -25,8 +25,7 @@ pub const CC0_PLAYER_HEIGHT_M: f32 = 1.72;
 /// step. The heel or ball can still be bearing weight on the flat.
 struct StairEntry {
     yaw: f32,
-    phase: f32,
-    run: f32,
+    stride: footing::Stride,
     weight: f32,
     roll: [f32; 2],
     offsets: [Vec3; 2],
@@ -42,8 +41,7 @@ impl StairEntry {
         });
         Some(Self {
             yaw,
-            phase: walk.phase,
-            run: walk.sprint_01,
+            stride: walk.stride(),
             weight: walk.blend,
             roll,
             offsets,
@@ -53,7 +51,7 @@ impl StairEntry {
     fn support(&self) -> usize {
         // Running can leave both shoes airborne. Use the leading
         // heel in the last part of its descent.
-        usize::from((self.phase + 0.11 * self.run).fract() >= 0.5)
+        usize::from((self.stride.phase + 0.11 * self.stride.run).fract() >= 0.5)
     }
 
     fn transfer(&self, step: &mut TreadPose, yaw: f32, weight: f32) {
@@ -116,8 +114,7 @@ pub(super) struct WalkPose {
 /// `72`-joint (`1.72 m`) skeleton (`L_Thigh`/`L_Shin`/`L_Foot`/`L_ToeBase` & right equivalents).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Cc0WalkPose {
-    pub(super) pelvis_dy: f32,
-    pub(super) pelvis_sway_x: f32,
+    pub(super) hips: Vec3,
     /// Correct-sign pelvic axial twist (`-cos(tau)` advances leading hip forward, `M6`).
     pub(super) pelvis_yaw: f32,
     pub(super) pelvis_roll: f32,
@@ -287,9 +284,9 @@ impl WalkCycle {
                 }
             }
             let blend = pose.ease_in(0.72);
-            self.sprint_01 = entry.run * (1. - blend);
+            self.sprint_01 = entry.stride.run * (1. - blend);
             self.blend = entry.weight + (1. - entry.weight) * blend;
-            let lag = (entry.phase - first as f32 * 0.5 + 0.5).rem_euclid(1.) - 0.5;
+            let lag = (entry.stride.phase - first as f32 * 0.5 + 0.5).rem_euclid(1.) - 0.5;
             self.phase = (self.phase + lag * (1. - pose.ease_in(1.5))).rem_euclid(1.);
             entry.transfer(&mut pose, yaw, blend);
         }
@@ -448,21 +445,32 @@ impl WalkCycle {
     pub(super) fn pose_cc0(&self, contrapposto: f32) -> Cc0WalkPose {
         let targets = self.targets();
 
-        let mut pelvis =
-            footing::Pelvis::at(self.phase, self.sprint_01, self.blend(), contrapposto, 0.);
+        // The incoming stride drives pelvis height and reach until the
+        // first tread takes the load. Retain its slope and step length.
+        let mut stride = self.stride();
+        if let Some(entry) = &self.arrival
+            && self.tread.is_some()
+        {
+            stride = footing::Stride {
+                phase: stride.phase,
+                run: stride.run,
+                blend: stride.blend,
+                ..entry.stride
+            };
+        }
+        let mut pelvis = footing::Pelvis::at(stride, contrapposto, 0.);
         pelvis.vault -= 0.046 * self.turn_load.powi(2) * (3. - 2. * self.turn_load);
         let rocker = if let Some(step) = self.tread {
-            pelvis.vault += (step.support * self.blend() - pelvis.vault) * step.ease_in(0.72);
+            pelvis.on_tread(step.support, step.ease_in(0.72));
             footing::Rocker::on_steps(step.yaw, step.roll)
         } else {
             self.tracks.balance(&mut pelvis);
             self.rocker()
         };
         let world_ankle_rocker = rocker.angles();
-        let (dy, legs) = pelvis.plant(targets, rocker);
+        let (hips, legs) = pelvis.plant(targets, rocker);
         Cc0WalkPose {
-            pelvis_dy: dy,
-            pelvis_sway_x: pelvis.sway,
+            hips,
             pelvis_yaw: pelvis.yaw,
             pelvis_roll: pelvis.roll,
             world_ankle_rocker,
@@ -480,16 +488,18 @@ impl super::PlayerCc0Pose {
         sprint_01: f32,
         hip_half_width: f32,
     ) -> Self {
-        Self::turn_sample(phase, blend, sprint_01, hip_half_width, 0.)
+        Self::turn_sample(phase, blend, sprint_01, hip_half_width, 0., 0., 0.)
     }
-    // Isolate twisting clearance at any point of the stride. Swing a
-    // constant one-radian arc over the sole marks without advancing phase.
+    // Apply a turn and the filtered lean independently. The bank
+    // can persist through braking after the feet finish the turn.
     pub(crate) fn turn_sample(
         phase: f32,
         blend: f32,
         sprint_01: f32,
         hip_half_width: f32,
         angle: f32,
+        acceleration_pitch: f32,
+        bank: f32,
     ) -> Self {
         let mut cycle = WalkCycle {
             phase,
@@ -503,17 +513,19 @@ impl super::PlayerCc0Pose {
             cycle.place(angle, 0.125, false);
         }
         let p = cycle.pose_cc0(0.);
-        let arms = [false, true].map(|right| cycle.free_arm(right, 1.68));
+        let pitch = 0.13 * sprint_01 * blend + acceleration_pitch;
+        let arms =
+            [false, true].map(|right| cycle.free_arm(right, 1.68).counter_lean(right, pitch, bank));
         let shoulders = cycle.shoulders(1.68);
         Self {
             hips_delta_rot: p.pelvis_rotation(),
-            hips_delta_pos: Vec3::new(p.pelvis_sway_x, p.pelvis_dy, 0.),
+            hips_delta_pos: p.hips,
             legs: p.legs,
             lock_feet: true,
             world_ankle_dorsi: p.world_ankle_rocker,
-            torso_pitch: blend * (0.028 + 0.13 * sprint_01),
+            torso_pitch: 0.028 * blend + pitch,
             torso_yaw: shoulders.yaw - p.pelvis_yaw,
-            torso_roll: shoulders.roll - 0.83 * p.pelvis_roll,
+            torso_roll: shoulders.roll - 0.83 * p.pelvis_roll + bank,
             head_yaw: shoulders.head_yaw(),
             head_roll: shoulders.head_roll(),
             upper_arm_dir: arms.map(|a| a.upper),
@@ -570,7 +582,7 @@ mod tests {
                     let source = Quat::from_rotation_y(yaw) * walk.contact(leg == 1, t > 0.5);
                     assert!(source.distance(at) < 0.001);
                     assert!(at.distance(*pins[leg].get_or_insert(at)) < 0.001);
-                    assert!(walk.pose_cc0(0.).pelvis_dy.is_finite());
+                    assert!(walk.pose_cc0(0.).hips.y.is_finite());
                     assert_eq!(walk.landing, None);
                 }
                 assert_eq!(loads, [(outside == 1, false), (outside == 0, true)]);
@@ -727,7 +739,9 @@ mod tests {
                 let mut yaw = 0.;
                 let mut previous = None;
                 let run_up = (approach as f32 * seconds * hz as f32).round() as i32;
-                let limit = if approach == 0 { 0.25 } else { 0.80 };
+                // The short route plants before the corner. A long approach
+                // can transfer weight between the two sampled frames.
+                let limit = if approach == 0 { 0.05 } else { 0.60 };
                 for tick in -run_up..=hz {
                     let t = f64::from(dt) * f64::from(tick);
                     let pos = if tick < 0 {
@@ -759,11 +773,11 @@ mod tests {
                     );
                     // A midline crossing shifts the belt toward both boots.
                     // Neither leg should have to support a fully extended hip.
-                    let neutral = footing::Pelvis::at(walk.phase, 0., walk.blend(), 0., 0.);
+                    let neutral = footing::Pelvis::at(walk.stride(), 0., 0.);
                     let pose = walk.pose_cc0(0.);
-                    let offset = pose.pelvis_sway_x - neutral.sway;
+                    let offset = pose.hips.x - neutral.sway;
                     assert!(offset.abs() <= 0.052);
-                    let hips = Vec3::new(pose.pelvis_sway_x, pose.pelvis_dy, 0.);
+                    let hips = pose.hips;
                     let knees = [1., -1.].map(|side| {
                         let leg = pose.legs[usize::from(side < 0.)];
                         footing::knee(hips, pose.pelvis_rotation(), leg[0], leg[4], side)
@@ -792,7 +806,7 @@ mod tests {
                         previous = feet;
                     }
                     assert_eq!(stop.footprints(), [Vec2::X * 0.103, Vec2::NEG_X * 0.103]);
-                    assert_eq!(stop.pose_cc0(0.).pelvis_sway_x, 0.);
+                    assert_eq!(stop.pose_cc0(0.).hips.x, 0.);
                 }
             }
         }
@@ -892,7 +906,7 @@ mod tests {
                                 < 0.0001
                         );
                     }
-                    assert!((before.pelvis_dy - after.pelvis_dy).abs() < 0.0001);
+                    assert!(before.hips.distance(after.hips) < 0.0001);
                     assert!(arm.upper.distance(w.free_arm(true, 1.8).upper) < 0.0001);
                     assert!(w.landing.is_none());
                 }
@@ -1006,14 +1020,14 @@ mod tests {
                         && speed == 0.
                     {
                         assert!(
-                            (previous - solved.pelvis_dy).abs() < 0.0055,
+                            (previous - solved.hips.y).abs() < 0.0055,
                             "a snapping vertical step at {rise} phase {}",
                             walk.phase
                         );
                     }
-                    last_dy = Some(solved.pelvis_dy);
-                    range.0 = range.0.min(solved.pelvis_dy);
-                    range.1 = range.1.max(solved.pelvis_dy);
+                    last_dy = Some(solved.hips.y);
+                    range.0 = range.0.min(solved.hips.y);
+                    range.1 = range.1.max(solved.hips.y);
                     assert!(
                         range.1 - range.0 < 0.067,
                         "{speed} on {rise}: pelvis {range:?}"
@@ -1021,7 +1035,7 @@ mod tests {
                 }
                 let pose = PlayerCc0Pose {
                     hips_delta_rot: solved.pelvis_rotation(),
-                    hips_delta_pos: Vec3::new(solved.pelvis_sway_x, solved.pelvis_dy, 0.),
+                    hips_delta_pos: solved.hips,
                     legs: solved.legs,
                     lock_feet: true,
                     world_ankle_dorsi: solved.world_ankle_rocker,
@@ -1106,13 +1120,16 @@ mod tests {
         let ms = walk.pose_cc0(0.);
         // A little residual flex absorbs the step. A permanently bent
         // support knee makes a walk read as a shuffle.
-        assert!((0.09..0.24).contains(&ms.legs[0][1]), "{:?}", ms.legs[0]);
-        let mut previous = ds.pelvis_dy;
+        assert!((0.09..0.16).contains(&ms.legs[0][1]), "{:?}", ms.legs[0]);
+        // Weight transfers onto the leading foot, then the planted leg
+        // extends as the torso passes over it. Neither boot moves with it.
+        assert!(ds.hips.z > 0.009 && ms.hips.z < -0.009);
+        let mut previous = ds.hips.y;
         let mut flexion = 0.0_f32;
         for i in 1..=120 {
             walk.phase = i as f32 / 120.;
             let pose = walk.pose_cc0(0.);
-            let y = pose.pelvis_dy;
+            let y = pose.hips.y;
             // Straightening the unloaded knee twice gives a visible kick
             // behind the body, even when both contacts are exact.
             if (0.36..0.68).contains(&walk.phase) {
@@ -1133,10 +1150,10 @@ mod tests {
             ds.pelvis_yaw
         );
         assert!(
-            (0.025..0.065).contains(&(ms.pelvis_dy - ds.pelvis_dy)),
+            (0.025..0.065).contains(&(ms.hips.y - ds.hips.y)),
             "vault between double support and mid-stance must be visible in the solved pelvis, got {} to {}",
-            ds.pelvis_dy,
-            ms.pelvis_dy
+            ds.hips.y,
+            ms.hips.y
         );
     }
     #[test]
@@ -1207,6 +1224,9 @@ mod tests {
                     if i == 0 || i == 60 {
                         let dir = if i == 0 { -1. } else { 1. };
                         assert!(dir * (shoulder.z - point("R_UpperArm").z) > 0.020);
+                        // The upper arm itself must swing past vertical.
+                        // Flexing the elbow alone can still lift the wrist.
+                        assert!(dir * (elbow.z - shoulder.z) > 0.035);
                     }
                 }
                 if i == 0 || i == 60 {

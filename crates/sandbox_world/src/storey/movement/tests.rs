@@ -477,6 +477,7 @@ fn remote_guest_cannot_use_a_nearby_room_key_and_can_leave_from_inside() {
 
 #[test]
 fn fitted_room_routes_turn_around_walls_and_actions_recheck_floor_capacity_and_utilities() {
+    use crate::interaction_fx::InteractionVerb;
     use crate::routines::player_parity::PlayerFixtureActionKind;
     for seed in [42, 573114, 99173] {
         let mut world = Sandbox::new_region_version(seed, V3).unwrap();
@@ -636,6 +637,11 @@ fn fitted_room_routes_turn_around_walls_and_actions_recheck_floor_capacity_and_u
             assert_eq!(world.agents.drives_of(player).bladder, 85);
             assert_eq!(world.agent_fixture_use(player).unwrap().at, target);
             let uses = world.agent_routine(player).unwrap().toiletry_uses;
+            assert!(
+                !world
+                    .drain_interaction_fx()
+                    .any(|e| e.verb == InteractionVerb::Flush)
+            );
             assert!(!world.start_fixture_action(visitor, prompt).accepted);
             for mut loaded in [
                 world
@@ -652,19 +658,52 @@ fn fitted_room_routes_turn_around_walls_and_actions_recheck_floor_capacity_and_u
                     Some(key)
                 );
                 assert!(!loaded.start_fixture_action(visitor, prompt).accepted);
-                for _ in 0..3 {
+                let duration = loaded
+                    .agent_fixture_use(player)
+                    .expect("occupied fitting")
+                    .total_ticks;
+                assert_eq!(
+                    duration,
+                    crate::routines::atomic::atomic_spec(
+                        crate::routines::atomic::AtomicKind::UseToilet
+                    )
+                    .duration_ticks
+                        + 2
+                );
+                for _ in 1..duration {
                     loaded.step_agent_routine_tick(player);
                 }
+                // Keep the stall until the operator has stood back up.
+                assert_eq!(
+                    loaded
+                        .agent_fixture_use(player)
+                        .expect("occupied fitting")
+                        .remaining_ticks,
+                    1
+                );
+                assert!(!loaded.start_fixture_action(visitor, prompt).accepted);
+                loaded.step_agent_routine_tick(player);
                 assert!(loaded.agent_fixture_use(player).is_none());
                 assert!(loaded.player_active_fixture_action().is_none());
                 assert_eq!(loaded.agents.drives_of(player).bladder, 0);
                 let state = loaded.agent_routine(player).unwrap();
                 assert_eq!(state.toiletry_uses, uses + 1);
                 assert!(state.pending_wash_hands);
+                let flushes: Vec<_> = loaded
+                    .drain_interaction_fx()
+                    .filter(|e| e.verb == InteractionVerb::Flush)
+                    .map(|e| (e.actor, e.pos))
+                    .collect();
+                assert_eq!(flushes, [(player, target)]);
                 assert!(loaded.ai_affordances().get(key).unwrap().is_available());
                 assert!(loaded.start_fixture_action(visitor, prompt).accepted);
             }
             assert!(world.abort_agent_atomic(player, true));
+            assert!(
+                !world
+                    .drain_interaction_fx()
+                    .any(|e| e.verb == InteractionVerb::Flush)
+            );
             assert_eq!(world.agents.drives_of(player).bladder, 85);
             assert_eq!(world.agent_routine(player).unwrap().toiletry_uses, uses);
             walk_to(&mut world, fx.stair_tile);

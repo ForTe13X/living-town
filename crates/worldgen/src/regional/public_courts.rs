@@ -20,6 +20,10 @@ pub(super) struct CourtAtlas {
 }
 
 impl CourtAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.by_chunk.contains_key(&chunk)
+    }
+
     pub(super) fn plan(world: &RegionalWorld) -> Self {
         use rayon::prelude::*;
         let per_settlement: Vec<Vec<PublicCourt>> = world

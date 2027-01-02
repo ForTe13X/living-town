@@ -41,6 +41,10 @@ struct ChunkSite {
 }
 
 impl CivicAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk)
+    }
+
     pub(super) fn for_version(mut self, version: u32) -> Self {
         for site in &mut self.sites {
             site.fitted_washroom = super::fitted_public_washrooms(version);

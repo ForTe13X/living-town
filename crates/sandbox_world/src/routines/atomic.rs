@@ -227,6 +227,27 @@ pub struct AtomicSpec {
     pub allows_concurrent_media: bool,
 }
 
+impl AtomicSpec {
+    /// The fitting stays reserved while the actor sits down and stands
+    /// up. The two transfers do not provide additional hygiene or relief.
+    pub(super) fn fixture_ticks(&self) -> u16 {
+        match self.kind {
+            AtomicKind::UseToilet => self.duration_ticks + 2,
+            _ => self.duration_ticks,
+        }
+    }
+
+    pub(super) fn working_tick(&self, action: &ActiveAtomic) -> bool {
+        // Read the persisted interval. A shorter action in an older save
+        // or a household supply stop has no reserved transfer time.
+        if action.total_ticks <= self.duration_ticks {
+            return true;
+        }
+        let edge = (self.fixture_ticks().min(action.total_ticks) - self.duration_ticks) / 2;
+        action.remaining_ticks > edge && action.remaining_ticks <= action.total_ticks - edge
+    }
+}
+
 pub fn atomic_spec(kind: AtomicKind) -> AtomicSpec {
     use SmallVec as SV;
     match kind {

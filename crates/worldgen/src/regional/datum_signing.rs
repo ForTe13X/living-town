@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn datum_grade_receipts_prove_zero_post_stage_elevation_drift_across_seeds_42_and_573114() {
         for seed in [42_u64, 573_114] {
-            let w300 = RegionalWorld::new_v2(seed).expect("v300 world");
+            let w300 = crate::surveys::version(seed, crate::PCG_V2_REGION_GENERATOR_VERSION);
             let audit = w300.audit_datum_grade_receipts();
             assert!(
                 audit.is_clean(),
@@ -615,7 +615,7 @@ mod tests {
             assert_eq!(audit.aggregate_digest64, audit_again.aggregate_digest64);
 
             // Frozen v215 also signs its water banks & trunk highway bridges with 0 cm drift.
-            let w215 = RegionalWorld::new(seed).expect("v215 world");
+            let w215 = crate::surveys::current(seed);
             let audit_215 = w215.audit_datum_grade_receipts();
             assert!(
                 audit_215.is_clean(),
@@ -629,7 +629,7 @@ mod tests {
 
     #[test]
     fn simulated_1cm_post_signing_height_mutation_trips_datum_grade_receipt_for_every_kind() {
-        let world = RegionalWorld::new_v2(42).expect("v300 world");
+        let world = crate::surveys::version(42, crate::PCG_V2_REGION_GENERATOR_VERSION);
         let clean = world.audit_datum_grade_receipts();
         assert!(clean.is_clean());
 

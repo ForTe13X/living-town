@@ -60,16 +60,16 @@ impl CountySegmentIndex {
         let mut road_bins: FxHashMap<Point, Vec<u32>> = FxHashMap::default();
         for (index, &segment) in segments.iter().enumerate() {
             let idx = index as u32;
-            let min_x =
-                (segment.from.x.min(segment.to.x) - ROAD_HALF_WIDTH).div_euclid(ROAD_BIN_METRES);
-            let max_x =
-                (segment.from.x.max(segment.to.x) + ROAD_HALF_WIDTH).div_euclid(ROAD_BIN_METRES);
-            let min_y =
-                (segment.from.y.min(segment.to.y) - ROAD_HALF_WIDTH).div_euclid(ROAD_BIN_METRES);
-            let max_y =
-                (segment.from.y.max(segment.to.y) + ROAD_HALF_WIDTH).div_euclid(ROAD_BIN_METRES);
-            for by in min_y..=max_y {
-                for bx in min_x..=max_x {
+            let lo = road_bin(Point::new(
+                segment.from.x.min(segment.to.x) - ROAD_HALF_WIDTH,
+                segment.from.y.min(segment.to.y) - ROAD_HALF_WIDTH,
+            ));
+            let hi = road_bin(Point::new(
+                segment.from.x.max(segment.to.x) + ROAD_HALF_WIDTH,
+                segment.from.y.max(segment.to.y) + ROAD_HALF_WIDTH,
+            ));
+            for by in lo.y..=hi.y {
+                for bx in lo.x..=hi.x {
                     road_bins.entry(Point::new(bx, by)).or_default().push(idx);
                 }
             }
@@ -173,49 +173,23 @@ impl Edge {
 }
 
 pub(super) fn covers(atlas: &RegionAtlas, point: Point) -> bool {
-    let x = point.x - REGION_MIN_X;
-    let y = point.y - REGION_MIN_Y;
-    let nearest_column = x.div_euclid(PITCH);
-    let nearest_row = y.div_euclid(PITCH);
-    let half_search = MAX_WARP + ROAD_HALF_WIDTH;
-
-    // Each warped grid line stays inside its own strip. Within it, only the
-    // nominal segment and its two neighbors can reach the query point.
-    if (y.rem_euclid(PITCH) - PITCH / 2).abs() <= half_search {
-        let column = (x - PITCH / 2).div_euclid(PITCH);
-        for c in column - 1..=column + 1 {
-            let edge = Edge {
-                column: c,
-                row: nearest_row,
-                axis: Axis::Horizontal,
-            };
-            if covers_edge(atlas, point, edge) {
-                return true;
-            }
-        }
-    }
-    if (x.rem_euclid(PITCH) - PITCH / 2).abs() <= half_search {
-        let row = (y - PITCH / 2).div_euclid(PITCH);
-        for r in row - 1..=row + 1 {
-            let edge = Edge {
-                column: nearest_column,
-                row: r,
-                axis: Axis::Vertical,
-            };
-            if covers_edge(atlas, point, edge) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn covers_edge(atlas: &RegionAtlas, point: Point, edge: Edge) -> bool {
-    if !edge.inside() {
+    // A warped grid line stays within its own strip. Almost half the
+    // map can skip even the bin lookup.
+    let outside = |p: i32| (p.rem_euclid(PITCH) - PITCH / 2).abs() > MAX_WARP + ROAD_HALF_WIDTH;
+    if outside(point.x - REGION_MIN_X) && outside(point.y - REGION_MIN_Y) {
         return false;
     }
-    let segment = edge.segment(atlas.seed);
-    in_corridor(point, segment.from, segment.to, ROAD_HALF_WIDTH) && edge.retained(atlas, segment)
+    // The atlas retains these edges once, including the choice of
+    // feeders and cross-links. Bins already include the road shoulder.
+    segments_in_road_bin(atlas, road_bin(point))
+        .any(|s| in_corridor(point, s.from, s.to, ROAD_HALF_WIDTH))
+}
+
+fn road_bin(p: Point) -> Point {
+    Point::new(
+        p.x.div_euclid(ROAD_BIN_METRES),
+        p.y.div_euclid(ROAD_BIN_METRES),
+    )
 }
 
 pub(super) fn segments(atlas: &RegionAtlas) -> impl Iterator<Item = CountyRoadSegment> + '_ {
@@ -247,30 +221,37 @@ pub(super) fn segments_in_chunk(atlas: &RegionAtlas, coord: ChunkCoord) -> Vec<C
         origin.x + CHUNK_SIZE - 1 + margin,
         origin.y + CHUNK_SIZE - 1 + margin,
     );
-    // A warped endpoint can reach across its nominal position by MAX_WARP.
-    // An edge may start one grid interval before the search box.
-    let grid = |lo: i32, hi: i32, start: i32, end: i32| {
-        let first = (lo - start - PITCH / 2 - MAX_WARP).div_euclid(PITCH);
-        let last = (hi - start - PITCH / 2 + MAX_WARP).div_euclid(PITCH);
-        (first - 1).max(0)..=last.min(end - 1)
+    // Filter the same retained segments as the point survey. Most
+    // chunks fit inside one bin. Across a seam, combine by atlas
+    // index to preserve construction order and visit each road once.
+    let first = road_bin(min);
+    let last = road_bin(max);
+    let overlaps = |s: &CountyRoadSegment| {
+        s.from.x.min(s.to.x) <= max.x
+            && s.from.x.max(s.to.x) >= min.x
+            && s.from.y.min(s.to.y) <= max.y
+            && s.from.y.max(s.to.y) >= min.y
     };
-    let mut result = Vec::new();
-    for row in grid(min.y, max.y, REGION_MIN_Y, ROWS) {
-        for column in grid(min.x, max.x, REGION_MIN_X, COLUMNS) {
-            for axis in [Axis::Horizontal, Axis::Vertical] {
-                let edge = Edge { column, row, axis };
-                if let Some(segment) = edge.retained_segment(atlas)
-                    && segment.from.x.min(segment.to.x) <= max.x
-                    && segment.from.x.max(segment.to.x) >= min.x
-                    && segment.from.y.min(segment.to.y) <= max.y
-                    && segment.from.y.max(segment.to.y) >= min.y
-                {
-                    result.push(segment);
-                }
+    if first == last {
+        return segments_in_road_bin(atlas, first)
+            .filter(overlaps)
+            .collect();
+    }
+    let index = &atlas.county_index;
+    let mut ids = Vec::new();
+    for y in first.y..=last.y {
+        for x in first.x..=last.x {
+            if let Some(bin) = index.road_bins.get(&Point::new(x, y)) {
+                ids.extend_from_slice(bin);
             }
         }
     }
-    result
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| index.segments[id as usize])
+        .filter(overlaps)
+        .collect()
 }
 
 fn intersection(seed: u64, column: i32, row: i32) -> Point {
@@ -360,51 +341,71 @@ mod tests {
     }
 
     #[test]
-    fn retained_axes_share_chunk_halos_at_ordinary_bends() {
-        for (seed, bend, arm_count) in [
-            (42, Point::new(-95_185, -12_668), 2),
-            (42, Point::new(-111_776, -38_289), 3),
-            (731, Point::new(-93_789, -23_460), 2),
+    fn retained_axes_share_chunk_halos_at_bends_and_bin_seams() {
+        for (seed, bends) in [
+            (
+                42,
+                &[
+                    (Point::new(-95_185, -12_668), 2),
+                    (Point::new(-111_776, -38_289), 3),
+                ][..],
+            ),
+            (731, &[(Point::new(-93_789, -23_460), 2)][..]),
         ] {
             let atlas = RegionAtlas::with_connected_lakes(seed);
             let all: Vec<_> = atlas.county_segments().collect();
-            let coord = bend.chunk();
-            let bend_axes: Vec<_> = atlas
-                .county_segments_in_chunk(coord)
-                .into_iter()
-                .filter(|axis| axis.from == bend || axis.to == bend)
-                .collect();
-            assert_eq!(bend_axes.len(), arm_count, "seed {seed}, {bend:?}");
-            for dz in -1..=1 {
-                for dx in -1..=1 {
-                    let next = ChunkCoord::new(coord.x + dx, coord.y + dz);
-                    let origin = next.origin();
-                    let axes = atlas.county_segments_in_chunk(next);
-                    let expected: Vec<_> = all
-                        .iter()
-                        .copied()
-                        .filter(|axis| {
-                            let margin = ROAD_HALF_WIDTH + 2;
-                            axis.from.x.min(axis.to.x) <= origin.x + CHUNK_SIZE - 1 + margin
-                                && axis.from.x.max(axis.to.x) >= origin.x - margin
-                                && axis.from.y.min(axis.to.y) <= origin.y + CHUNK_SIZE - 1 + margin
-                                && axis.from.y.max(axis.to.y) >= origin.y - margin
-                        })
-                        .collect();
-                    assert_eq!(axes, expected);
-                    for z in -1..=CHUNK_SIZE {
-                        for x in -1..=CHUNK_SIZE {
-                            let point = Point::new(origin.x + x, origin.y + z);
-                            assert_eq!(
-                                atlas.county_road(point),
-                                axes.iter().any(|axis| in_corridor(
-                                    point,
-                                    axis.from,
-                                    axis.to,
-                                    ROAD_HALF_WIDTH,
-                                )),
-                                "seed {seed}, {point:?}",
-                            );
+            for &(bend, arm_count) in bends {
+                let coord = bend.chunk();
+                let bend_axes: Vec<_> = atlas
+                    .county_segments_in_chunk(coord)
+                    .into_iter()
+                    .filter(|axis| axis.from == bend || axis.to == bend)
+                    .collect();
+                assert_eq!(bend_axes.len(), arm_count, "seed {seed}, {bend:?}");
+            }
+            // Discover a retained road at a negative bin seam. Its
+            // halo must see the axis once in the same order as the
+            // full survey, including the diagonal neighbours.
+            let seam = all
+                .iter()
+                .map(|s| midpoint(s.from, s.to))
+                .find(|p| p.x < 0 && p.x.rem_euclid(ROAD_BIN_METRES) <= 1 && atlas.county_road(*p))
+                .unwrap();
+            for coord in bends.iter().map(|(p, _)| p.chunk()).chain([seam.chunk()]) {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        let next = ChunkCoord::new(coord.x + dx, coord.y + dz);
+                        let origin = next.origin();
+                        let axes = atlas.county_segments_in_chunk(next);
+                        let expected: Vec<_> = all
+                            .iter()
+                            .copied()
+                            .filter(|axis| {
+                                let margin = ROAD_HALF_WIDTH + 2;
+                                axis.from.x.min(axis.to.x) <= origin.x + CHUNK_SIZE - 1 + margin
+                                    && axis.from.x.max(axis.to.x) >= origin.x - margin
+                                    && axis.from.y.min(axis.to.y)
+                                        <= origin.y + CHUNK_SIZE - 1 + margin
+                                    && axis.from.y.max(axis.to.y) >= origin.y - margin
+                            })
+                            .collect();
+                        assert_eq!(axes, expected);
+                        for z in -1..=CHUNK_SIZE {
+                            for x in -1..=CHUNK_SIZE {
+                                let point = Point::new(origin.x + x, origin.y + z);
+                                assert_eq!(
+                                    atlas.county_road(point),
+                                    !atlas.is_lake(point)
+                                        && !atlas.is_inland_water(point)
+                                        && axes.iter().any(|axis| in_corridor(
+                                            point,
+                                            axis.from,
+                                            axis.to,
+                                            ROAD_HALF_WIDTH,
+                                        )),
+                                    "seed {seed}, {point:?}",
+                                );
+                            }
                         }
                     }
                 }

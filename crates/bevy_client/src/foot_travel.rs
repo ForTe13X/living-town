@@ -8,6 +8,10 @@ use sandbox_world::{PlayerUsableFixture, agents::AgentId};
 use worldgen::Point;
 use worldgen::storeys::StoreyPosition;
 
+// A step countdown uses f32 seconds. Frame time accumulates in nanoseconds.
+// Treat sub-microsecond differences as one boundary for both strides.
+const CLOCK_EPSILON: f64 = 1e-6;
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Action {
     Fixture(PlayerUsableFixture),
@@ -100,6 +104,54 @@ impl Turn {
     }
 }
 
+/// The part of the previous stride still visible after ownership
+/// crosses a tile. Relative displacements survive a render rebase.
+#[derive(Clone, Copy, Debug)]
+struct Runout {
+    arrival: f64,
+    seconds: f32,
+    duration: f32,
+    back: Vec2,
+    incoming: Vec2,
+}
+
+impl Runout {
+    // Integrate the corner terms in at_phase over the last u of a
+    // stride. The new heading shares the weight of t*(1-t)^2
+    // and t*(1-t)^3 to round off the peak speed. The old heading
+    // trails off as t*(1-t)^6. Average both through the braking ramp.
+    fn bend(self, u: f32) -> Vec2 {
+        self.back * (0.5 * u.powi(3) * (1. / 3. - u * u / 5.))
+            + self.incoming * (u.powi(7) * (1. / 7. - u / 8.))
+    }
+
+    fn mean(self, now: f64) -> Vec2 {
+        let span = self.seconds / self.duration;
+        let remaining = ((self.arrival - now) as f32 / self.duration).clamp(-span, 1.);
+        let straight = if remaining <= 0. {
+            0.5 * (span + remaining).powi(2) / span
+        } else if remaining > 1. - span {
+            1. - 0.5 * (1. - remaining).powi(2) / span
+        } else {
+            remaining + 0.5 * span
+        };
+        let offset = self.back * straight;
+        if self.incoming == Vec2::ZERO {
+            return offset;
+        }
+        let early = (remaining + span).min(1.);
+        let late = remaining.max(0.);
+        offset + (self.bend(early) - self.bend(late)) / span
+    }
+
+    fn at(self, now: f64) -> Option<Vec2> {
+        let elapsed = (now - self.arrival) as f32;
+        (-(CLOCK_EPSILON as f32)..=self.seconds)
+            .contains(&elapsed)
+            .then(|| self.mean(now))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Passage {
     cell: Point,
@@ -110,6 +162,7 @@ pub(super) struct Passage {
     arrival: f64,
     turn: Option<Turn>,
     incoming: Vec2,
+    previous: Option<Runout>,
     bearing: Option<Bearing>,
     request: Option<Request>,
 }
@@ -143,9 +196,8 @@ impl Passage {
         } else {
             (diagonal - 2 * delta).as_vec2() * 0.25
         };
-        let join = previous
-            .filter(|p| p.cell == from && now - p.arrival < 0.12)
-            .map_or(Vec2::ZERO, |p| p.end);
+        let linked = previous.filter(|p| p.cell == from && now - p.arrival < 0.12);
+        let join = linked.map_or(Vec2::ZERO, |p| p.end);
         Some(Self {
             cell: to,
             start: join - delta.as_vec2(),
@@ -155,6 +207,7 @@ impl Passage {
             arrival: now + f64::from(remaining.clamp(0., seconds)),
             turn: None,
             incoming: Vec2::ZERO,
+            previous: linked.map(Self::runout),
             bearing: None,
             request: None,
         })
@@ -208,10 +261,11 @@ impl Passage {
     pub fn join_turn(&mut self, previous: Option<Self>, from: Point) -> Option<f32> {
         use std::f32::consts::{PI, TAU};
         let last = previous?;
-        let pause = (self.accepted - last.arrival) as f32;
-        if last.cell != from || pause < 0. {
+        let pause = self.accepted - last.arrival;
+        if last.cell != from || pause < -CLOCK_EPSILON {
             return None;
         }
+        let pause = pause.max(0.) as f32;
         let settled = last
             .bearing
             .filter(|b| self.accepted >= last.ready_at() && b.recent(self.accepted));
@@ -268,26 +322,60 @@ impl Passage {
 
     pub fn preparing(&self, cell: Point, now: f64) -> bool {
         cell == self.cell
-            && now + 1e-6 >= self.accepted
-            && now + 1e-6 < self.arrival - f64::from(self.duration)
+            && now + CLOCK_EPSILON >= self.accepted
+            && now + CLOCK_EPSILON < self.arrival - f64::from(self.duration)
     }
 
     pub fn offset(self, cell: Point, now: f64) -> Option<Vec2> {
-        if cell != self.cell || now + 1e-6 < self.accepted || now > self.arrival {
+        if cell != self.cell || now + CLOCK_EPSILON < self.accepted || now > self.arrival {
             return None;
         }
         let phase = 1. + (now - self.arrival) as f32 / self.duration;
-        let t = phase.max(0.);
+        Some(self.at_phase(phase.max(0.)))
+    }
+
+    fn at_phase(self, t: f32) -> Vec2 {
         if self.incoming != Vec2::ZERO {
             // The incoming tangent dies away faster than the new step
             // gathers speed. The lateral term t(1-t)^6 never exceeds
             // 5.7 cm. Both corrections and their slopes vanish at arrival.
-            let coast = (1. - t).powi(3);
-            return Some(
-                self.start * (1. - t * (1. - coast)) + self.incoming * (t * coast * coast),
-            );
+            let u = 1. - t;
+            let coast = 0.5 * u * u * (1. + u);
+            return self.start * (1. - t * (1. - coast)) + self.incoming * (t * u.powi(6));
         }
-        Some(self.start.lerp(self.end, t))
+        self.start.lerp(self.end, t)
+    }
+
+    // Half the response interval is the visual lag at cruising speed.
+    // Shorten it for running so the root follows by at most a sixth of a step.
+    fn response(self) -> f32 {
+        0.110_f32.min(self.duration / 3.)
+    }
+
+    fn runout(self) -> Runout {
+        let seconds = self.response();
+        Runout {
+            arrival: self.arrival,
+            seconds,
+            duration: self.duration,
+            back: self.start - self.end,
+            incoming: self.incoming,
+        }
+    }
+
+    /// Accelerate into a step and coast out of it. On a continuous walk
+    /// the two ramps add to the original velocity. On a stop the last
+    /// ramp dies out during the existing support transfer. Never predict
+    /// a successful move from a pressed key or a queued waypoint.
+    pub fn visual_offset(self, cell: Point, now: f64) -> Option<Vec2> {
+        if cell != self.cell || now + CLOCK_EPSILON < self.accepted {
+            return None;
+        }
+        if now >= self.arrival {
+            return self.runout().at(now).map(|offset| self.end + offset);
+        }
+        let tail = self.previous.and_then(|r| r.at(now)).unwrap_or_default();
+        Some(self.end + self.runout().mean(now) + tail)
     }
 
     fn ready_at(&self) -> f64 {
@@ -297,7 +385,7 @@ impl Passage {
     /// Only a support transfer, accepted step and closing boots delay a new stance.
     /// Neither camera interpolation nor rendering gates the simulation.
     pub fn approaching(&self, cell: Point, now: f64) -> bool {
-        cell == self.cell && now + 1e-6 >= self.accepted && now < self.ready_at()
+        cell == self.cell && now + CLOCK_EPSILON >= self.accepted && now < self.ready_at()
     }
 
     pub fn queue(&mut self, exp: &mut crate::Expedition, action: Action) {
@@ -318,7 +406,7 @@ impl Passage {
         let w = &exp.world;
         if request.walker != Walker::current(exp)
             || self.cell != w.player()
-            || now + 1e-6 < self.accepted
+            || now + CLOCK_EPSILON < self.accepted
             || now > self.ready_at() + 0.25
         {
             self.request = None;
@@ -365,6 +453,46 @@ impl Passage {
 mod tests {
     use super::*;
     use crate::{SPRINT_STEP_SECONDS, STEP_SECONDS};
+    #[test]
+    fn a_continuous_walk_keeps_its_speed_and_the_last_stride_brakes_once() {
+        for axis in [IVec2::X, IVec2::NEG_X, IVec2::Y, IVec2::NEG_Y] {
+            let p = Point::new(-1, -210_000);
+            let q = Point::new(p.x + axis.x, p.y + axis.y);
+            let r = Point::new(q.x + axis.x, q.y + axis.y);
+            let d = axis.as_vec2();
+            for seconds in [SPRINT_STEP_SECONDS, STEP_SECONDS, 0.70] {
+                let a = Passage::begin(None, p, q, IVec2::ZERO, seconds, seconds, 80.)
+                    .expect("first stride");
+                // Accept on the frame clock, even when the countdown
+                // places the crossing a few nanoseconds later.
+                let at = (a.arrival * 1e6).round() / 1e6;
+                let b = Passage::begin(Some(a), q, r, IVec2::ZERO, seconds, seconds, at)
+                    .expect("second stride");
+                let ramp = a.response();
+                assert_eq!(a.visual_offset(q, 80.), Some(-d));
+                assert!(a.visual_offset(p, a.arrival).is_none());
+                let mut rest = -1.;
+                assert!(
+                    (b.visual_offset(r, at).unwrap() + d).distance(a.visual_offset(q, at).unwrap())
+                        < 1e-5
+                );
+                for j in 0..=64 {
+                    let t = ramp * j as f32 / 64.;
+                    let now = a.arrival + f64::from(t);
+                    let x = b.visual_offset(r, now).expect("moving offset") + d;
+                    let coast = a.visual_offset(q, now).expect("braking offset");
+                    assert!(x.distance(d * ((t - ramp * 0.5) / seconds)) < 1e-5);
+                    let remaining = coast.dot(d);
+                    assert!((rest..=0.).contains(&remaining));
+                    rest = remaining;
+                    assert_eq!(a.velocity(q, now), None);
+                }
+                assert!(rest.abs() < 1e-6);
+                assert!(b.visual_offset(r, b.ready_at()).is_none());
+            }
+        }
+    }
+
     #[test]
     fn reversal_uses_the_stationary_part_of_the_step_and_one_full_stride() {
         let from = Point::new(-20, 63);
@@ -500,6 +628,27 @@ mod tests {
                     assert!((last..=1.).contains(&along));
                     assert!((0.0..0.057).contains(&r.dot(dir.as_vec2())));
                     last = along;
+                }
+                // Compare the analytic time average to independent
+                // samples of the two accepted strides across both joins.
+                let width = f64::from(p.response());
+                for t in [0., 0.05, 0.11, 0.25, 0.7, 1., 1.05, 1.11] {
+                    let now = old.arrival + t * f64::from(dt);
+                    let actual = p.visual_offset(cell, now).unwrap_or_default() + across.as_vec2();
+                    let mut sum = Vec2::ZERO;
+                    for n in 0..128 {
+                        let time = now - (f64::from(n) + 0.5) * width / 128.;
+                        sum += if time < old.arrival {
+                            old.offset(via, time).unwrap()
+                        } else {
+                            p.offset(cell, time).unwrap_or_default() + across.as_vec2()
+                        };
+                    }
+                    assert!(
+                        actual.distance(sum / 128.) < 2e-5,
+                        "phase {t}: {actual:?} vs {:?}",
+                        sum / 128.
+                    );
                 }
                 assert_eq!(
                     p.velocity(cell, p.accepted),

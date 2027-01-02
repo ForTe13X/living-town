@@ -326,83 +326,62 @@ fn missing_wgpu_adapter_diagnostic_errors_without_fallback_and_lists_available()
     assert!(diag.error.is_none());
 }
 
-#[test]
-fn non_blocking_loading_overlay_renders_first_frame_while_world_builds_async() {
+fn load_after_overlay(seed: u64, configure: impl FnOnce(&mut App)) -> App {
     let mut app = App::new();
     app.add_plugins(headless_minimal_plugins());
     ensure_headless_primitives(&mut app);
-    configure_sim_sets(&mut app);
-    app.insert_resource(PendingWorldBuild::spawn(|| {
-        std::thread::sleep(Duration::from_millis(15));
-        Ok(Expedition::test_instance(Sandbox::new(77)))
+
+    // Release the build after observing the pending frames. Plugin setup can
+    // take longer than a small artificial delay on a busy test runner.
+    let (release, pending) = std::sync::mpsc::channel();
+    app.insert_resource(PendingWorldBuild::spawn(move || {
+        pending
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| err.to_string())?;
+        Ok(Expedition::test_instance(Sandbox::new(seed)))
     }))
     .add_plugins(LoadingPlugin);
-
-    // First frame runs immediately (< 0.5 s) showing LoadingOverlay while background task builds world.
+    configure(&mut app);
     app.finish();
     app.cleanup();
-    app.update();
-    assert!(!app.world().resource::<LoadingState>().ready);
-    assert!(
-        app.world_mut()
-            .query::<&LoadingOverlay>()
-            .iter(app.world())
-            .count()
-            == 1
-    );
+    let mut overlays = app.world_mut().query::<&LoadingOverlay>();
+    for _ in 0..2 {
+        app.update();
+        let state = app.world().resource::<LoadingState>();
+        assert!(!state.ready && !state.world_built && state.error.is_none());
+        assert!(!app.world().contains_resource::<Expedition>());
+        assert_eq!(overlays.iter(app.world()).count(), 1);
+    }
 
-    // Wait briefly for AsyncComputeTaskPool job, then poll until ready.
+    release.send(()).expect("world builder waiting");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.world().resource::<LoadingState>().ready && Instant::now() < deadline {
+    while !app.world().resource::<LoadingState>().ready {
+        let state = app.world().resource::<LoadingState>();
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(Instant::now() < deadline, "loading never became ready");
         std::thread::sleep(Duration::from_millis(5));
         app.update();
     }
-    assert!(app.world().resource::<LoadingState>().ready);
     assert!(app.world().contains_resource::<Expedition>());
-    assert_eq!(
-        app.world_mut()
-            .query::<&LoadingOverlay>()
-            .iter(app.world())
-            .count(),
-        0
-    );
+    assert_eq!(overlays.iter(app.world()).count(), 0);
+    app
+}
+
+#[test]
+fn non_blocking_loading_overlay_renders_first_frame_while_world_builds_async() {
+    let app = load_after_overlay(77, configure_sim_sets);
+    assert!(app.world().resource::<LoadingState>().world_built);
 }
 
 #[test]
 fn async_loading_with_full_client_plugins_does_not_panic_before_expedition_ready() {
-    let mut app = App::new();
-    // Dropping the sender on a failed assertion also releases the worker.
-    let (release_world, worker_gate) = std::sync::mpsc::channel();
-    app.add_plugins(headless_minimal_plugins());
-    ensure_headless_primitives(&mut app);
-    app.insert_resource(PendingWorldBuild::spawn(move || {
-        worker_gate.recv().map_err(|err| err.to_string())?;
-        Ok(Expedition::test_instance(Sandbox::new(42)))
-    }))
-    .add_plugins((
-        LoadingPlugin,
-        ClientPlugins {
+    let mut app = load_after_overlay(42, |app| {
+        app.add_plugins(ClientPlugins {
             open_inventory: false,
             hide_hud: false,
             enable_sound_bank: false,
-        },
-    ));
-
-    app.finish();
-    app.cleanup();
-    // Tick multiple frames before Expedition finishes building on AsyncComputeTaskPool.
-    app.update();
-    app.update();
-    assert!(!app.world().contains_resource::<Expedition>());
-
-    release_world.send(()).expect("world builder waiting");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !app.world().resource::<LoadingState>().ready && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-        app.update();
-    }
-    assert!(app.world().resource::<LoadingState>().ready);
-    assert!(app.world().contains_resource::<Expedition>());
+        });
+    });
     // Run one more frame after ready so streaming populates views without panics.
     app.update();
     let expedition = app.world().resource::<Expedition>();

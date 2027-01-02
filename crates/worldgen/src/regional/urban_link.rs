@@ -121,6 +121,10 @@ pub(super) struct UrbanAtlas {
 }
 
 impl UrbanAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk) || self.donor_chunks.contains_key(&chunk)
+    }
+
     pub(super) fn fitted_plans_mut(&mut self) -> impl Iterator<Item = &mut crate::BuildingPlan> {
         self.sites
             .iter_mut()
@@ -749,6 +753,7 @@ fn check_terrain(
     use UrbanRejection::*;
     let region_end = i64::from(anchor.radius + MAX_FRINGE).pow(2);
     let agricultural_end = i64::from(anchor.radius + CROP_FRINGE).pow(2);
+    let clear = world.vacancy_survey();
     let inspect = |point| {
         let sample = world.atlas.sample(point).ok_or(Terrain)?;
         let distance = distance_squared(anchor.center, point);
@@ -764,12 +769,7 @@ fn check_terrain(
             LandUse::Cropland => return Err(Cropland),
             _ => return Err(Terrain),
         }
-        if world.site_tile(point, sample.elevation_m).is_some()
-            || world
-                .farmsteads
-                .as_ref()
-                .is_some_and(|farms| farms.tile(point).is_some())
-        {
+        if !clear(point) {
             return Err(ExistingUse);
         }
         let prior = world.compose(point, sample, None);

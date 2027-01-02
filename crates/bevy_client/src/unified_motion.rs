@@ -809,6 +809,8 @@ pub struct UnifiedLocomotionPose {
     pub hip_splay: [f32; 2],
     /// Contact-constrained vertical offset in skeleton metres.
     pub support_dy: f32,
+    /// Fore-aft shift of the same pelvis used to reach the ground.
+    pub support_dz: f32,
     /// Eye-lead stochastic micro-glance yaw & pitch (`rad`).
     pub eye_glance_yaw: f32,
     pub eye_glance_pitch: f32,
@@ -990,12 +992,11 @@ pub(crate) fn grounded_locomotion(
     let pelvis_pitch_lean = (dynamics_overlay.pitch_rad + sprint_lean * 0.65).clamp(-0.14, 0.24);
     let corner_bank =
         (-state.yaw_vel_rps * state.speed_mps.clamp(0.0, 6.0) * 0.024).clamp(-0.12, 0.12) * blend;
-    let mut pelvis = stride::Pelvis::at(state.stride_phase, sp, blend, side, corner_bank * 0.45);
+    let mut pelvis = stride::Pelvis::at(state.stride(is_moving, hs), side, corner_bank * 0.45);
     state.tracks.balance(&mut pelvis);
     let pelvis_roll = pelvis.roll;
     let pelvis_yaw = pelvis.yaw;
     let thorax_yaw = shoulders.yaw - pelvis_yaw + narrow_passage_shoulder_yaw;
-    let pelvis_sway_x = pelvis.sway;
     let pelvis_vault_y = pelvis.vault;
     let spine_roll = shoulders.roll - side * 0.042 * w_idle
         + corner_bank * 0.55
@@ -1009,7 +1010,7 @@ pub(crate) fn grounded_locomotion(
     // World travel already reflects the resident's height. Undo actor
     // scale exactly once, before converting to the shared bind pose.
     let targets = [0, 1].map(|i| steps[i].with_y(ground[i] + foot_lift[i]) / hs);
-    let (support_dy, legs) = pelvis.plant(targets, rocker);
+    let (hips, legs) = pelvis.plant(targets, rocker);
     let [hip_pitch, knee_flex, mtp_toe_dorsi, hip_splay] =
         [0, 1, 3, 4].map(|component| legs.map(|l| l[component]));
 
@@ -1048,7 +1049,7 @@ pub(crate) fn grounded_locomotion(
         mtp_toe_dorsi,
         rocker3_ankle_lift,
         pelvis_vault_y,
-        pelvis_sway_x,
+        pelvis_sway_x: hips.x,
         pelvis_yaw,
         pelvis_roll,
         pelvis_pitch_lean,
@@ -1057,7 +1058,8 @@ pub(crate) fn grounded_locomotion(
         breath_pitch,
         clavicle_breath_lift,
         hip_splay,
-        support_dy,
+        support_dy: hips.y,
+        support_dz: hips.z,
         eye_glance_yaw,
         eye_glance_pitch,
         head_glance_yaw,

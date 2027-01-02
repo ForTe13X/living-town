@@ -317,6 +317,24 @@ def kitchen(takes):
         spoon = trim(takes, "plate", start, 0.56, 0.018, 0.108)
         yield 3380 * np.tanh(level(spoon, 239) / 3380)
 
+    # Grip, settle, leave the table, then tuck in the empty chair.
+    # Leave the little wooden stops on the two unweighted drags. Under
+    # load the trousers move against the seat on top of the leg noise.
+    def drag(start, seconds, rms):
+        clip = trim(takes, "chair", start, seconds, 0.011, 0.064)
+        out = np.zeros(round(0.56 * RATE))
+        out[:len(clip)] = level(clip, rms)
+        return 3420 * np.tanh(out / 3420)
+
+    def weight(start):
+        return level(trim(takes, "fold", start, 0.56, 0.017, 0.142), 114, 1350)
+
+    yield drag(0.797, 0.421, 522)
+    yield drag(7.305, 0.371, 421) + weight(1.714)
+    yield drag(7.493, 0.379, 379) + weight(6.664)
+    yield drag(3.936, 0.452, 486)
+
+
 
 def handled_goods(takes):
     def touch(name, start, target):
@@ -391,6 +409,44 @@ def bedding(takes):
     yield level(trim(takes, "frame", 3.139, 0.56, 0.012, 0.121), 249, 3070)
 
 
+def care(takes):
+    # The sip works for water and cartons too. Only crockery reaches the
+    # saucer in the last quarter of the recording.
+    sip = np.zeros(RATE)
+    sip[:9600] = level(trim(takes, "sip", 0.542, 0.4, 0.016, 0.061), 353, 3290)
+    sip[9360:17520] += level(trim(takes, "sip", 1.282, 0.34, 0.028, 0.051), 245, 2910)
+    sip[18000:] = level(trim(takes, "porcelain", 1.771, 0.25, 0.006, 0.078), 226, 3230)
+    yield sip
+    yield level(trim(takes, "bristles", 0.364, 1., 0.021, 0.067), 383, 3640)
+    soap = np.zeros(RATE)
+    soap[:6720] = level(trim(takes, "lather", 1.94, 0.28), 331, 4350)
+    soap[5280:] += level(trim(takes, "suds", 0.873, 0.78, 0.07, 0.086), 475, 5160)
+    yield soap
+
+    # Leave the siphon and last drips together. A quiet return of the
+    # spring overlaps the surge, then the water recedes into the bowl.
+    flush = level(trim(takes, "valve", 0.476, 3., 0.011, 0.32), 650, 9810)
+    flush[:7200] += level(trim(takes, "latch", 3.482, 0.30), 191, 2310)
+    flush[5040:43440] += level(trim(takes, "shower", 2.831, 1.60, 0.18, 0.48), 326)
+    yield 8460 * np.tanh(flush / 8460)
+
+def wildlife(takes):
+    # Keep two different performances per event. The tail ends before the
+    # next landing at ordinary speed, including on a quick succession of hops.
+    for name, starts, rms, peak in (
+        ("brush", (0.982, 3.659), 295, 5100),
+        ("bough", (1.421, 3.747), 572, 6720),
+        ("hooves", (1.416, 2.285), 664, 7070),
+        ("paddle", (1.765, 5.677), 385, 4610),
+        ("mallard", (4.646, 4.926), 925, 6690),
+        ("crow", (0.041, 4.540), 1170, 7230),
+    ):
+        for start in starts:
+            yield level(trim(takes, name, start, 0.68, 0.014, 0.065), rms, peak)
+
+
+
+
 def write(path, clips):
     data = np.concatenate(list(clips))
     if not np.isfinite(data).all() or np.abs(data).max() >= 32_767:
@@ -410,6 +466,8 @@ if __name__ == "__main__":
     write(opts.dest / "scuffs.wav", scuffs(opts.takes))
     write(opts.dest / "doors.wav", handling(opts.takes))
     write(opts.dest / "bathroom.wav", bathroom(opts.takes))
+    write(opts.dest / "wildlife.wav", wildlife(opts.takes))
+    write(opts.dest / "care.wav", care(opts.takes))
     write(opts.dest / "atmosphere.wav", atmosphere(opts.takes))
     write(opts.dest / "kitchen.wav", kitchen(opts.takes))
     write(opts.dest / "handling.wav", handled_goods(opts.takes))

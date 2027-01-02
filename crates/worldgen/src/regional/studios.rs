@@ -406,7 +406,12 @@ struct Surface {
     height: u16,
 }
 
-fn surface(world: &RegionalWorld, p: Point, owner: u32) -> Surface {
+fn surface(
+    vacant: &impl Fn(Point) -> bool,
+    world: &RegionalWorld,
+    p: Point,
+    owner: u32,
+) -> Surface {
     let Some(sample) = world.atlas.sample(p) else {
         // A settlement's belt can cross the playable atlas boundary.
         return Surface {
@@ -429,11 +434,7 @@ fn surface(world: &RegionalWorld, p: Point, owner: u32) -> Surface {
     let tile = world.compose(p, sample, None);
     let clear = tile.walkable()
         && tile.feature.is_none()
-        && world.site_tile(p, sample.elevation_m).is_none()
-        && world
-            .farmsteads
-            .as_ref()
-            .is_none_or(|a| a.tile(p).is_none())
+        && vacant(p)
         && world.urban_donor_at(p).is_none()
         && world.tract_donor_at(p).is_none()
         && world.fringe_donor_at(p).is_none();
@@ -576,6 +577,7 @@ pub(super) fn fit_block(
     let s_w = (block.rect.max.x - block.rect.min.x + 5) as usize;
     let s_h = (block.rect.max.y - block.rect.min.y + 5) as usize;
     let mut surface_grid = vec![None::<Surface>; s_w * s_h];
+    let vacant = world.vacancy_survey();
     let mut get = |p: Point| -> Surface {
         let gx = p.x - s_min_x;
         let gy = p.y - s_min_y;
@@ -584,11 +586,11 @@ pub(super) fn fit_block(
             if let Some(s) = surface_grid[gi] {
                 return s;
             }
-            let s = surface(world, p, anchor.id);
+            let s = surface(&vacant, world, p, anchor.id);
             surface_grid[gi] = Some(s);
             s
         } else {
-            surface(world, p, anchor.id)
+            surface(&vacant, world, p, anchor.id)
         }
     };
     for e in entrances(block, district, units) {

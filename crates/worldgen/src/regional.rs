@@ -4733,6 +4733,51 @@ impl RegionalWorld {
         self.layer_registry.tile_at(self, point, elevation_m)
     }
 
+    /// Local to one allocation pass. A negative lookup across all the
+    /// original layer indices clears an entire chunk. Occupied chunks
+    /// still resolve each point, including donors and off-site access.
+    fn vacancy_survey(&self) -> impl Fn(Point) -> bool + '_ {
+        use std::cell::Cell;
+        let empty = [const { Cell::new(None) }; 4];
+        move |point| {
+            // The park's off-site paths are keyed by point, outside
+            // the civic site's chunk index.
+            if self.park_fieldhouse_surface_at(point).is_some() {
+                return false;
+            }
+            let chunk = point.chunk();
+            let slot = &empty[((chunk.x & 1) + 2 * (chunk.y & 1)) as usize];
+            if slot.get() == Some(chunk) {
+                return true;
+            }
+            let min = chunk.origin();
+            let bounds = crate::district::Rect {
+                min,
+                max: end_of_chunk(min),
+            };
+            if !self.medical_campuses.iter().any(|m| m.near_chunk(chunk))
+                && !self.market_receivers.claims_chunk(chunk)
+                && !self.public_courts.claims_chunk(chunk)
+                && !self.industry.claims_chunk(chunk)
+                && !self.civic.claims_chunk(chunk)
+                && !self.fringe.claims_chunk(chunk)
+                && !self.estates.claims_chunk(chunk)
+                && !self.tracts.claims_chunk(chunk)
+                && !self.urban.claims_chunk(chunk)
+                && self.farmsteads.as_ref().is_none_or(|f| !f.overlaps(bounds))
+            {
+                slot.set(Some(chunk));
+                return true;
+            }
+            // Grade only colors the returned tile after the ownership check.
+            self.site_tile(point, 0).is_none()
+                && self
+                    .farmsteads
+                    .as_ref()
+                    .is_none_or(|f| f.tile(point).is_none())
+        }
+    }
+
     // Older allocation layers must see their original inputs even if newer
     // catalogues were already materialized, reused, or evicted.
     fn site_tile(&self, point: Point, elevation_m: u16) -> Option<Tile> {
@@ -6866,6 +6911,38 @@ mod tests {
         assert_eq!(w.venues_v2().len(), 64);
         assert_eq!(&hex(&h)[..16], "cd14cf426b279e96");
         assert_eq!(&hex(&so)[..16], "1007ad17aca863d2");
+
+        // Reuse this cold world. Cross chunk boundaries, revisit slots
+        // after collisions, and exercise both occupied and vacant points.
+        let clear = w.vacancy_survey();
+        let mut seen = [false; 2];
+        let anchors = [w.spawn(), Point::new(-1, -1), Point::new(0, 0)]
+            .into_iter()
+            .chain(w.market_receivers().iter().map(|s| s.dock_door).take(4))
+            .chain(w.public_courts().iter().map(|s| s.id).take(4))
+            .chain(w.farmsteads().iter().map(|s| s.yard).take(4))
+            .chain(w.industrial_sites().iter().map(|s| s.id).take(4))
+            .chain(w.civic_sites().iter().map(|s| s.id).take(4))
+            .chain(w.fringe_sites().iter().map(|s| s.id).take(4))
+            .chain(w.employment_estates().iter().map(|s| s.id).take(4))
+            .chain(w.settlement_tracts().iter().map(|s| s.access).take(4))
+            .chain(w.urban_districts().iter().map(|s| s.accesses[0]).take(4))
+            .chain(w.medical_campuses().iter().map(|s| s.entrance).take(4));
+        for p in anchors {
+            let a = p.chunk().origin();
+            for origin in [a, p] {
+                for y in [-1, 0, 1, CHUNK_SIZE, 2 * CHUNK_SIZE, 0] {
+                    for x in -2..=2 * CHUNK_SIZE {
+                        let q = Point::new(origin.x + x, origin.y + y);
+                        let vacant = w.site_tile(q, 310).is_none()
+                            && w.farmsteads.as_ref().is_none_or(|f| f.tile(q).is_none());
+                        assert_eq!(clear(q), vacant, "vacancy at {q:?}");
+                        seen[usize::from(vacant)] = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, [true, true]);
     }
 
     #[test]

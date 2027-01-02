@@ -23,39 +23,7 @@ impl Seating {
         let contact = body_contact_for(world, actor).filter(|p| !p.sleep)?;
         let meal = crate::assembly_view::eating_for(world, actor);
         let phase = SeatTransfer::phase(user);
-        let side = if contact.backrest.is_some() {
-            let from = world.agent_position(actor).point;
-            let across = Quat::from_rotation_y(contact.yaw) * Vec3::X;
-            let offset = -contact.horizontal().dot(across);
-            // Use the side already in the aisle. From directly behind,
-            // choose the side with more passage along the installed seat.
-            if offset.abs() > 0.18 {
-                offset.signum()
-            } else {
-                let clearance = |sign: f32| {
-                    let delta = across * sign;
-                    let dx = delta.x.round() as i32;
-                    let dy = delta.z.round() as i32;
-                    [from, user.at.point]
-                        .into_iter()
-                        .filter(|&p| {
-                            let next = worldgen::Point::new(p.x + dx, p.y + dy);
-                            match world.active_non_grid_fixtures() {
-                                Some(floor) => floor.allows_step(user.at.level, p, next),
-                                None => world.actor_step_cost(actor, p, next, next).is_some(),
-                            }
-                        })
-                        .count()
-                };
-                if clearance(-1.) > clearance(1.) {
-                    -1.
-                } else {
-                    1.
-                }
-            }
-        } else {
-            1.
-        };
+        let side = contact.seat_side(world, user);
         let channel = world.agent_routine(actor)?.media.channel;
         let toilet = user.service == AffordanceKind::Toilet;
         let media = meal.is_none()
@@ -120,8 +88,8 @@ impl Seating {
             grip_in_stance =
                 Quat::from_rotation_y(-face) * ((grip - forward * grip_shift) / height - via);
             stand -= forward * pull;
-            grasp = ease((self.phase - 0.10) / (SeatTransfer::GRASP - 0.10))
-                * ease((0.55 - self.phase) / (0.55 - SeatTransfer::RELEASE));
+            grasp = ease(self.phase / SeatTransfer::GRASP)
+                * ease((0.58 - self.phase) / (0.58 - SeatTransfer::RELEASE));
             // Bend enough to reach even for a tall operator, then free
             // the backrest before turning into the opening.
             pose.hips_delta_pos.y -= grasp * (1.37 - rail.grips[0].y / height - 0.43).max(0.);
@@ -150,10 +118,21 @@ impl Seating {
                 // Take two short steps under the table while sliding in.
                 // The planted shoe remains fixed relative to the floor.
                 let lead = (i == 0) == (self.side > 0.);
-                let t = ease(2. * slide - if lead { 0. } else { 1. });
-                // Stagger the final footprints so the leading leg can
-                // reach its landing without pulling the hips off the seat.
+                // Let the leading heel take the load before the other
+                // shoe leaves the floor, in either direction of travel.
+                const STEP: f32 = 0.430;
+                let start = if lead { 0. } else { 1. - STEP };
+                let t = entry::pivot((slide - start) / STEP);
+                // The chair can still be moving when the leading heel
+                // arrives. Keep that shoe airborne until its landing is
+                // within reach, even for a short diner on a high cushion.
                 let advance = rail.pull / height - if lead { 0.036 } else { 0. };
+                let t = if lead {
+                    let reach = super::super::footing::seated_reach(pose.hips_delta_pos.y);
+                    t.min((home + (reach - back).max(0.)) / advance)
+                } else {
+                    t
+                };
                 boot.z += advance * t - home;
                 boot.y += 0.022 * 4. * t * (1. - t);
             }
@@ -180,16 +159,21 @@ impl Seating {
         }
         if grasp > 0. {
             let hand = usize::from(self.side > 0.);
-            let local = grip_in_stance;
+            // Lift over the pocket on approach and release. Both
+            // corrections vanish while the hand carries the backrest.
+            let arc = 4. * grasp * (1. - grasp);
+            let local = grip_in_stance + Vec3::Y * (0.14 * arc);
             let (base, axes) = chest(pose);
             let span = axes.inverse() * (local - base) - shoulder(-self.side);
             pose.head_pitch += 0.35 * grasp;
             pose.head_yaw += local.x.atan2(local.z) * 0.52 * grasp;
-            pose.wrist_roll[hand] -= self.side * 0.9 * grasp;
-            pose.wrist_flex[hand] -= 0.25 * grasp;
-            pose.finger_curl[hand] += 0.39 * grasp;
+            pose.wrist_roll[hand] += (-self.side * 1.06 - pose.wrist_roll[hand]) * grasp;
+            pose.wrist_flex[hand] += (-0.25 - pose.wrist_flex[hand]) * grasp;
+            pose.finger_curl[hand] += (0.67 - pose.finger_curl[hand]) * grasp;
             pose.thumb_grip[hand] += 0.44 * grasp;
             aim_pad(pose, hand, span, grasp);
+            let out = Vec3::new(-self.side * 0.24, 0., 0.31);
+            pose.forearm_dir[hand] = (pose.forearm_dir[hand] + out * arc).normalize_or(Vec3::NEG_Y);
         }
         if let Some(meal) = self.meal {
             dine(pose, meal, height);
@@ -202,13 +186,16 @@ impl Seating {
 fn lap(pose: &mut PlayerCc0Pose, sit: f32, lean: f32) {
     let (base, axes) = chest(pose);
     for (i, sign) in [1., -1.].into_iter().enumerate() {
-        pose.upper_arm_dir[i] = Vec3::new(sign * 0.14, -0.98, -0.08).normalize();
-        pose.forearm_dir[i] = Vec3::new(-sign * 0.04, -0.94, 0.31).normalize();
-        pose.clavicle_lift[i] = 0.;
-        pose.wrist_flex[i] = -0.08 * sit;
-        pose.wrist_roll[i] = sign * (0.16 + 0.62 * sit);
-        pose.wrist_deviation[i] = 0.04;
-        pose.finger_curl[i] = 0.28 - 0.08 * sit;
+        // Release the chair into the same relaxed pose as the end of
+        // a walk. Leave room for the coat even before the new layers load.
+        let arm = super::super::footing::SwingCycle::default().free_arm(i == 1, 0.27);
+        pose.upper_arm_dir[i] = arm.upper;
+        pose.forearm_dir[i] = arm.lower;
+        pose.clavicle_lift[i] = arm.lift;
+        pose.wrist_flex[i] = arm.wrist * (1. - sit);
+        pose.wrist_roll[i] = arm.roll + sign * 1.24 * sit;
+        pose.wrist_deviation[i] = arm.deviation;
+        pose.finger_curl[i] = arm.curl;
         pose.thumb_grip[i] = 0.20;
         if sit > 0. {
             let [pitch, _, _, _, splay] = pose.legs[i];
@@ -219,9 +206,18 @@ fn lap(pose: &mut PlayerCc0Pose, sit: f32, lean: f32) {
                 splay,
                 sign,
             );
-            let pad = knee + Vec3::new(-sign * 0.025, 0.077 + 0.11 * lean, -0.030);
+            // The index rests near the knee, the palm about a fifth
+            // of the way up the thigh. Follow that slope on high stools
+            // and low cushions. Travel outside the rising leg on the way.
+            let hip_y = SPINE[0].y + pose.hips_delta_pos.y;
+            let pad = knee
+                + Vec3::new(
+                    sign * (0.14 * lean - 0.015),
+                    0.091 + 0.20 * (hip_y - knee.y) + 0.105 * lean,
+                    0.022,
+                );
             let span = axes.inverse() * (pad - base) - shoulder(sign);
-            aim_pad(pose, i, span, ease(sit / 0.85));
+            aim_pad(pose, i, span, ease(sit / 0.70));
         }
     }
 }

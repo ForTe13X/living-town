@@ -57,6 +57,10 @@ struct ChunkSite {
 }
 
 impl IndustryAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk)
+    }
+
     pub(super) fn plan(world: &RegionalWorld) -> Self {
         use rayon::prelude::*;
 

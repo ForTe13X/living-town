@@ -10877,7 +10877,7 @@ pub fn follow_explorer(
                 .locomotion
                 .as_deref()
                 .and_then(|l| l.passage)
-                .and_then(|p| p.offset(expedition.world.player(), time.elapsed_secs_f64()))
+                .and_then(|p| p.visual_offset(expedition.world.player(), time.elapsed_secs_f64()))
         {
             let at = next_xz_target + travel;
             Vec3::new(

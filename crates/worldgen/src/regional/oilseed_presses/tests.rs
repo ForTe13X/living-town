@@ -14,7 +14,7 @@ fn oilseed_parcels_fit_ordinary_county_access_and_preserve_earlier_layouts() {
     let mut expanded = 0;
     let mut populated_seeds = 0;
     for seed in [42, 7, 81] {
-        let world = RegionalWorld::new(seed).expect("latest generator remains valid");
+        let world = crate::surveys::current(seed);
         let prior = RegionalWorld::with_version(seed, POSTAL_COLLECTION_REGION_GENERATOR_VERSION)
             .expect("previous generator remains valid");
         assert!(prior.oilseed_presses().is_empty());

@@ -96,6 +96,18 @@ impl Sandbox {
                 }))
     }
 
+    /// The same dispenser and unopened reserves the wash draws from at
+    /// completion. Inspecting a live basin does not reserve or spend a dose.
+    pub fn can_lather(&self, user: FixtureUse) -> bool {
+        if user.activity != AtomicKind::WashHands || user.running_water() != Some(WashOutlet::Basin)
+        {
+            return false;
+        }
+        let site = self.washroom_stock(user.actor, Some(user.site));
+        self.venue_toiletry_units(site).1 > 0
+            || self.economy.spoilage.site_qty(site, ItemKind::Soap) > 0
+    }
+
     /// Pick a source before touching any inventory. A working tap is not
     /// a substitute for a shower, and carrying a bottle cannot run one.
     pub(super) fn needs_carried_water(

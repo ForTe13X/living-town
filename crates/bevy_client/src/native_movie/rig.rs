@@ -2,8 +2,8 @@
 //! time. These belong to the fixed movie ledger, never to the simulation.
 use crate::{
     Expedition, ExplorerView,
-    assembly_view::{HeldUnit, station_pose},
-    character_cast::Cc0BoneRole,
+    assembly_view::{ChairPart, HeldUnit, SeatTransfer, body_contact, station_pose},
+    character_cast::{Cc0BoneRole, WardrobeAttachedGarment},
     explorer_figure::{ExplorerCc0Player, PlayerCc0BoneRest, PlayerCc0Pose},
 };
 use bevy::{camera::primitives::Aabb, ecs::system::SystemParam, prelude::*};
@@ -17,7 +17,10 @@ pub(crate) struct Sampler<'w, 's> {
     enabled: Option<Res<'w, Record>>,
     actor: Query<'w, 's, (Entity, &'static GlobalTransform), With<ExplorerCc0Player>>,
     explorer: Query<'w, 's, (&'static GlobalTransform, &'static PlayerCc0Pose), With<ExplorerView>>,
+    hierarchy: Query<'w, 's, &'static Children>,
+    layers: Query<'w, 's, (&'static WardrobeAttachedGarment, &'static Visibility)>,
     bones: Query<'w, 's, (&'static PlayerCc0BoneRest, &'static GlobalTransform)>,
+    chairs: Query<'w, 's, (&'static ChairPart, &'static GlobalTransform)>,
     articles: Query<
         'w,
         's,
@@ -55,6 +58,21 @@ struct Targets {
     remaining: f32,
     pressing: [bool; 2],
     hands: [Point; 2],
+}
+
+/// Keep absent mounts and duplicate chairs unmeasured. The contact is
+/// read from the propagated mesh independently of the arm solver.
+#[derive(Serialize)]
+struct SeatGrip {
+    hand: usize,
+    center: Option<Point>,
+}
+
+#[derive(Serialize)]
+struct Seat {
+    at: [i32; 3],
+    phase: f32,
+    grip: Option<SeatGrip>,
 }
 
 /// Where a free hand could meet the installed rail. Compare to
@@ -104,11 +122,22 @@ fn frame_extent(
     Some(edge)
 }
 
+/// Local layer visibility on the controlled skeleton. A missing outfit
+/// during a rebind cannot establish that a privacy swap succeeded.
+#[derive(Default, Serialize)]
+struct Outfit {
+    hair_mesh: Option<usize>,
+    clothed: bool,
+    wrap: bool,
+    expected_wrap: bool,
+}
+
 #[derive(Serialize)]
 pub(super) struct Sample {
     cell: [i32; 2],
     offset: Point,
     posture: String,
+    outfit: Option<Outfit>,
     eye: Option<Point>,
     root: Point,
     forward: Point,
@@ -118,11 +147,61 @@ pub(super) struct Sample {
     targets: Option<Targets>,
     rail: Option<Rail>,
     carry: Option<Carry>,
+    seat: Option<Seat>,
     left: Side,
     right: Side,
 }
 
 impl Sampler<'_, '_> {
+    fn seat(&self, world: &sandbox_world::Sandbox, origin: Vec3) -> Option<Seat> {
+        let user = world.agent_fixture_use(world.active_protagonist_id())?;
+        let seat = body_contact(world).filter(|s| !s.sleep)?;
+        let phase = SeatTransfer::phase(user);
+        let grip = if seat.backrest.is_some()
+            && (SeatTransfer::GRASP..=SeatTransfer::RELEASE).contains(&phase)
+        {
+            let hand = usize::from(seat.seat_side(world, user) > 0.);
+            let mut matches = self.chairs.iter().filter_map(|(part, tf)| {
+                let socket = part.grip(user, hand)?;
+                Some((tf.transform_point(socket) - origin).to_array())
+            });
+            let center = matches.next().filter(|_| matches.next().is_none());
+            Some(SeatGrip { hand, center })
+        } else {
+            None
+        };
+        Some(Seat {
+            at: [user.at.point.x, i32::from(user.at.level), user.at.point.y],
+            phase,
+            grip,
+        })
+    }
+
+    fn outfit(&self, actor: Entity, world: &sandbox_world::Sandbox) -> Option<Outfit> {
+        let mut outfit = Outfit::default();
+        let mut bound = false;
+        for entity in self.hierarchy.iter_descendants(actor) {
+            let Ok((piece, visibility)) = self.layers.get(entity) else {
+                continue;
+            };
+            bound = true;
+            if *visibility == Visibility::Hidden {
+                continue;
+            }
+            match *piece {
+                WardrobeAttachedGarment::Hair(index) => outfit.hair_mesh = Some(index),
+                WardrobeAttachedGarment::BathWrap => outfit.wrap = true,
+                WardrobeAttachedGarment::Street | WardrobeAttachedGarment::Footwear => {
+                    outfit.clothed = true
+                }
+            }
+        }
+        outfit.expected_wrap = world
+            .agent_shower_phase(world.active_protagonist_id())
+            .is_some_and(|phase| phase.wearing_wrap());
+        bound.then_some(outfit)
+    }
+
     pub(super) fn sample(&self, expedition: Option<&Expedition>) -> Option<Box<Sample>> {
         self.enabled.as_ref()?;
         let expedition = expedition?;
@@ -134,8 +213,10 @@ impl Sampler<'_, '_> {
         let origin = base.translation();
         let offset = origin - crate::ground_rel(at, expedition.render_origin);
         let mut sample = Sample {
+            outfit: self.outfit(actor, &expedition.world),
             cell: [at.x, at.y],
             offset: offset.to_array(),
+            seat: self.seat(&expedition.world, origin),
             eye: self
                 .camera
                 .single()
@@ -265,9 +346,7 @@ impl Sampler<'_, '_> {
                         &mut sample.right
                     };
                     side.ankle = joint();
-                    let bind = bone.rest_world_rot.inverse();
-                    [side.heel, side.ball] = crate::unified_motion::stride::Rocker::contact_marks()
-                        .map(|mark| Some((tf.transform_point(bind * mark) - origin).to_array()));
+                    [side.heel, side.ball] = bone.sole(tf).map(|p| Some((p - origin).to_array()));
                 }
                 LToe => sample.left.toe = joint(),
                 RToe => sample.right.toe = joint(),

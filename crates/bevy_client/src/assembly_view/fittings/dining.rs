@@ -149,19 +149,23 @@ impl SeatTransfer {
     }
 
     pub(crate) fn phase(user: sandbox_world::routines::FixtureUse) -> f32 {
-        let seconds = f32::from(user.total_ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32();
-        let u = user.timing.fraction();
-        let edge = if eating::serving(user.activity).is_some() {
-            Self::meal_edge(seconds)
-        } else {
-            (0.40 * seconds).min(1.25)
-        };
-        (u.min(1. - u) * seconds / edge).clamp(0., 1.)
+        let timing = user.timing;
+        if eating::serving(user.activity).is_some() {
+            // Bite and chair travel share the meal's authored clock.
+            let seconds =
+                f32::from(user.total_ticks.max(1)) * sandbox_world::WORLD_TICK.as_secs_f32();
+            let u = timing.fraction();
+            return (u.min(1. - u) * seconds / Self::meal_edge(seconds)).clamp(0., 1.);
+        }
+        // A short visit can start part-way through a simulation tick.
+        // Keep both transfers on the actual interval, with time at rest.
+        let edge = (0.44 * (timing.elapsed + timing.remaining).as_secs_f32()).min(1.25);
+        (timing.elapsed.min(timing.remaining).as_secs_f32() / edge.max(f32::EPSILON)).clamp(0., 1.)
     }
 
     // The backrest moves only under the hand or under the seated hips.
-    pub(crate) const GRASP: f32 = 0.29;
-    pub(crate) const RELEASE: f32 = 0.42;
+    pub(crate) const GRASP: f32 = 0.32;
+    pub(crate) const RELEASE: f32 = 0.44;
     pub(crate) const SLIDE: f32 = 0.83;
 
     pub(crate) fn extension(phase: f32) -> f32 {
@@ -172,11 +176,33 @@ impl SeatTransfer {
     }
 }
 
+impl models::Chair {
+    pub(super) fn fitted_grips(self, fit: &Fitted) -> [Vec3; 2] {
+        self.grips.map(|g| {
+            fit.frame
+                .point(fit.scale * Vec3::from_array(g.map(f32::from)) * MM)
+        })
+    }
+}
+
 #[derive(Component)]
-pub(in crate::assembly_view) struct ChairPart {
+pub(crate) struct ChairPart {
     site: Point,
     at: worldgen::storeys::StoreyPosition,
     travel: Vec3,
+    grips: [Vec3; 2],
+}
+
+impl ChairPart {
+    /// Socket in the actual movable mesh, including the fitting's rotation
+    /// and scale. The near hand uses the opposite socket when turned in.
+    pub(crate) fn grip(
+        &self,
+        user: sandbox_world::routines::FixtureUse,
+        hand: usize,
+    ) -> Option<Vec3> {
+        (self.site == user.site && self.at == user.at).then(|| self.grips[1 - hand])
+    }
 }
 
 impl Fitted {
@@ -205,6 +231,7 @@ impl Fitted {
         commands.entity(part).insert(ChairPart {
             site,
             at,
+            grips: guide.fitted_grips(self),
             travel: self.frame.rot * Vec3::Z * (f32::from(guide.pull) * MM),
         });
     }

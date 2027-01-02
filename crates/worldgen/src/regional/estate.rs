@@ -125,6 +125,10 @@ struct Candidate {
 }
 
 impl EstateAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk)
+    }
+
     pub(super) fn plan(world: &RegionalWorld) -> Self {
         let mut result = Self::default();
         let mut graph = BTreeMap::<Point, Vec<Point>>::new();
@@ -496,6 +500,7 @@ fn fits_ground(world: &RegionalWorld, site: EmploymentEstate) -> Result<(), Esta
     let crop_limit =
         (site.max.x - site.min.x) as usize * (site.max.y - site.min.y) as usize * CROP_PERCENT
             / 100;
+    let clear = world.vacancy_survey();
     for (point, _) in site.tiles() {
         let Some(sample) = world.atlas.sample(point) else {
             return Err(OutsideRegion);
@@ -506,12 +511,7 @@ fn fits_ground(world: &RegionalWorld, site: EmploymentEstate) -> Result<(), Esta
         if !world.atlas.is_dry_ground(point) {
             return Err(Water);
         }
-        if world.site_tile(point, sample.elevation_m).is_some()
-            || world
-                .farmsteads
-                .as_ref()
-                .is_some_and(|farms| farms.tile(point).is_some())
-        {
+        if !clear(point) {
             return Err(ExistingUse);
         }
         let existing = world.compose(point, sample, None);

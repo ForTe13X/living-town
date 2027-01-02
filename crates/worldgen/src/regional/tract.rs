@@ -100,6 +100,10 @@ struct Nomination {
 }
 
 impl TractAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk) || self.donor_chunks.contains_key(&chunk)
+    }
+
     pub(super) fn extend_commercial_street(
         &mut self,
         tract: Point,
@@ -671,6 +675,7 @@ fn fits_ground(
 ) -> Result<(), TractRejection> {
     use TractRejection::*;
     let limit = i64::from(anchor.radius + REACH).pow(2);
+    let clear = world.vacancy_survey();
     let eligible = |point| {
         let sample = world.atlas.sample(point).ok_or(Terrain)?;
         if sample.settlement.is_some() || distance_squared(point, anchor.center) >= limit {
@@ -684,12 +689,7 @@ fn fits_ground(
         {
             return Err(Terrain);
         }
-        if world.site_tile(point, sample.elevation_m).is_some()
-            || world
-                .farmsteads
-                .as_ref()
-                .is_some_and(|farms| farms.tile(point).is_some())
-        {
+        if !clear(point) {
             return Err(ExistingUse);
         }
         let old = if extension {

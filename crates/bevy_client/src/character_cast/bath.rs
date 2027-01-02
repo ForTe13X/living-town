@@ -281,7 +281,7 @@ pub(super) fn sync(
         ),
         With<ModularWardrobeAttached>,
     >,
-    mut clothes: Query<(&Name, &mut Visibility), With<WardrobeAttachedGarment>>,
+    mut clothes: Query<(&WardrobeAttachedGarment, &mut Visibility)>,
     names: Query<&Name>,
     children: Query<&Children>,
 ) {
@@ -339,8 +339,8 @@ pub(super) fn sync(
         };
         let mut garments = Vec::new();
         for sibling in siblings.iter() {
-            if let Ok((name, mut vis)) = clothes.get_mut(sibling)
-                && !name.as_str().starts_with("WardrobeHair")
+            if let Ok((piece, mut vis)) = clothes.get_mut(sibling)
+                && piece.removed_to_wash()
             {
                 garments.push((sibling, *vis));
                 *vis = Visibility::Hidden;
@@ -363,7 +363,7 @@ pub(super) fn sync(
                 bevy::camera::visibility::DynamicSkinnedMeshBounds,
                 CastMaterialPolished,
                 ModularWardrobeAttached,
-                WardrobeAttachedGarment,
+                WardrobeAttachedGarment::BathWrap,
                 Transform::IDENTITY,
                 Visibility::Inherited,
                 ChildOf(parent.parent()),

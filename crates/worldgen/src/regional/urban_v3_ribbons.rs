@@ -2530,7 +2530,7 @@ mod wave4_paving_and_wear_tests {
     #[test]
     fn civil_street_furniture_report_passes_live_v300_seeds_and_catches_intrusions() {
         for seed in [42_u64, 573_114] {
-            let world = RegionalWorld::new_v2(seed).expect("v300 world");
+            let world = crate::surveys::version(seed, crate::PCG_V2_REGION_GENERATOR_VERSION);
             let report = world.urban_ribbon_atlas().generate_civil_street_furniture();
             println!(
                 "[urban_v3_ribbons] seed={seed} ribbons={} crosswalks={} curb_cuts={} drains={} bus_bays={} furniture={} ped_intrusions={} pairing={:.1}% ada={:.1}% drains_cov={:.1}%",
@@ -2585,7 +2585,7 @@ mod wave4_paving_and_wear_tests {
         }
 
         // Frozen v215 remains untouched and yields an empty passing report.
-        let w215 = RegionalWorld::new(42).expect("v215 world");
+        let w215 = crate::surveys::current(42);
         let r215 = w215.urban_ribbon_atlas().generate_civil_street_furniture();
         assert!(r215.passed);
         assert_eq!(r215.ribbons_audited, 0);

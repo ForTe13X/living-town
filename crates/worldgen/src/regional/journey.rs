@@ -301,7 +301,7 @@ mod tests {
     #[test]
     fn regional_journeys_follow_streamed_roads_into_a_real_industrial_apron() {
         for seed in [42, 731, 20_261_117] {
-            let world = RegionalWorld::new(seed).unwrap();
+            let world = crate::surveys::current(seed);
             let journey = plan(&world).expect("a connected municipal journey");
             let route = &journey.route;
             let point_at = |kind| {

@@ -7,6 +7,7 @@ use super::{
 use crate::{
     Expedition,
     assembly_view::{Lod, WorldSource},
+    footfall_audio::WildlifeSource,
     site_observation::Observation,
     streaming::ChunkTaskKey,
 };
@@ -2523,7 +2524,7 @@ fn sync(
     view_assets: Res<ViewAssets>,
     mut scene: ResMut<OutdoorScene>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut transforms: Query<&mut Transform, With<OutdoorAnimal>>,
+    mut transforms: Query<(&mut Transform, &mut WildlifeSource), With<OutdoorAnimal>>,
 ) {
     let frame_started = Instant::now();
     let world = &expedition.world;
@@ -2934,6 +2935,7 @@ fn sync(
                 body: commands
                     .spawn((
                         OutdoorAnimal,
+                        WildlifeSource::Track(animal),
                         Mesh3d(assets.fauna[&animal.species].clone()),
                         MeshMaterial3d(assets.coat.clone()),
                         body,
@@ -2943,6 +2945,7 @@ fn sync(
                     commands
                         .spawn((
                             OutdoorAnimal,
+                            WildlifeSource::Silent,
                             Mesh3d(assets.ripple.clone()),
                             MeshMaterial3d(assets.water.clone()),
                             t,
@@ -2951,11 +2954,12 @@ fn sync(
                         .id()
                 }),
             });
-        if let Ok(mut t) = transforms.get_mut(view.body) {
+        if let Ok((mut t, mut source)) = transforms.get_mut(view.body) {
             *t = body;
+            source.set_if_neq(WildlifeSource::Track(animal));
         }
         if let (Some(id), Some(wake)) = (view.wake, wake)
-            && let Ok(mut t) = transforms.get_mut(id)
+            && let Ok((mut t, _)) = transforms.get_mut(id)
         {
             *t = wake;
         }

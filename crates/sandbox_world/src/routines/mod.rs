@@ -555,7 +555,12 @@ impl Sandbox {
             refund_work_buffer_to_agent(&mut self.agents, agent, &mut wb);
             return Err(ActionRejectReason::Unavailable);
         }
-        let due = now.saturating_add(u64::from(spec.duration_ticks));
+        let duration = if service.is_some() {
+            spec.fixture_ticks()
+        } else {
+            spec.duration_ticks
+        };
+        let due = now.saturating_add(u64::from(duration));
         if let Some((aff_id, _)) = service {
             if !self.ai_state.affordances.claim_affordance_at(
                 agent,
@@ -622,8 +627,8 @@ impl Sandbox {
             kind,
             started_tick: now,
             started_phase: self.tick_phase,
-            remaining_ticks: spec.duration_ticks,
-            total_ticks: spec.duration_ticks,
+            remaining_ticks: duration,
+            total_ticks: duration,
             work_buffer: wb,
             outputs: spec.item_outputs.to_vec(),
             interrupt: spec.interrupt,
@@ -1380,12 +1385,15 @@ impl Sandbox {
                                 st.best_restroom_progress = None;
                                 st.pending_wash_hands = true;
                             }
-                            fx_event =
-                                Some((InteractionVerb::Wash, Some(ItemKind::BlankPaper), None, 0));
+                            // A household supply point can satisfy the need without plumbing.
+                            if matches!(claimed, Some((AffordanceKind::Toilet, ..))) {
+                                fx_event = Some((InteractionVerb::Flush, None, None, 0));
+                            }
                         }
                         AtomicKind::TakeShower => {
                             let site = self.washroom_stock(agent, claimed_site);
-                            let _ = self.draw_toiletries(site, crate::economy::ToiletryUse::Shower);
+                            let used =
+                                self.draw_toiletries(site, crate::economy::ToiletryUse::Shower);
                             drives.apply_shower_comfort(22);
                             if let Some(st) = self.routines.agents.get_mut(&agent) {
                                 st.toiletry_uses = st.toiletry_uses.saturating_add(1);
@@ -1393,12 +1401,15 @@ impl Sandbox {
                                     Some((now / crate::economy::spoilage::TICKS_PER_DAY) as u32);
                                 st.pending_wash_hands = false;
                             }
-                            fx_event =
-                                Some((InteractionVerb::Wash, Some(ItemKind::Shampoo), None, 0));
+                            if used.soap_used > 0 {
+                                fx_event =
+                                    Some((InteractionVerb::Wash, Some(ItemKind::Shampoo), None, 0));
+                            }
                         }
                         AtomicKind::WashHands | AtomicKind::BrushTeeth => {
                             let site = self.washroom_stock(agent, claimed_site);
-                            let _ = self.draw_toiletries(site, crate::economy::ToiletryUse::Wash);
+                            let used =
+                                self.draw_toiletries(site, crate::economy::ToiletryUse::Wash);
                             drives.apply_wash_hands();
                             if let Some(st) = self.routines.agents.get_mut(&agent) {
                                 // A wash at the basin can stand in for a morning shower.
@@ -1412,12 +1423,14 @@ impl Sandbox {
                                 st.pending_wash_hands = false;
                                 st.toiletry_uses = st.toiletry_uses.saturating_add(1);
                             }
-                            let item = if finished.kind == AtomicKind::WashHands {
-                                ItemKind::Soap
-                            } else {
-                                ItemKind::Toothbrush
-                            };
-                            fx_event = Some((InteractionVerb::Wash, Some(item), None, 0));
+                            if finished.kind == AtomicKind::BrushTeeth || used.soap_used > 0 {
+                                let item = if finished.kind == AtomicKind::WashHands {
+                                    ItemKind::Soap
+                                } else {
+                                    ItemKind::Toothbrush
+                                };
+                                fx_event = Some((InteractionVerb::Wash, Some(item), None, 0));
+                            }
                         }
                         AtomicKind::DrinkWater
                         | AtomicKind::DrinkTea
@@ -1637,6 +1650,7 @@ impl Sandbox {
                         item,
                         hs_family: None,
                         settled_service: settles_on_completion(finished.kind)
+                            || finished.kind == AtomicKind::DrinkTea
                             || (claimed.is_some()
                                 && matches!(
                                     finished.kind,

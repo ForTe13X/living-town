@@ -867,6 +867,15 @@ pub(crate) struct PlayerCc0BoneRest {
     pub pos: Vec3,
 }
 
+impl PlayerCc0BoneRest {
+    /// Sole line in render space, including contact correction and actor scale.
+    pub(crate) fn sole(&self, tf: &GlobalTransform) -> [Vec3; 2] {
+        let bind = self.rest_world_rot.inverse();
+        crate::unified_motion::stride::Rocker::contact_marks()
+            .map(|mark| tf.transform_point(bind * mark))
+    }
+}
+
 #[derive(SystemParam)]
 pub(crate) struct PlayerSkinEnv<'w> {
     dx12_compat: Option<Res<'w, crate::assembly_view::quality::Dx12ForwardCompat>>,

@@ -45,6 +45,10 @@ struct ChunkSite {
 }
 
 impl FringeAtlas {
+    pub(super) fn claims_chunk(&self, chunk: ChunkCoord) -> bool {
+        self.chunks.contains_key(&chunk)
+    }
+
     pub(super) fn fit_bedrooms(&mut self, seed: u64, version: u32) {
         let mut plans: Vec<&mut BuildingPlan> = self.furnished.values_mut().collect();
         let added_lists: Vec<Vec<Point>> = plans
@@ -534,6 +538,7 @@ fn fits_ground(world: &RegionalWorld, site: FringeSite) -> bool {
     };
     let mut low = access.elevation_m;
     let mut high = access.elevation_m;
+    let clear = world.vacancy_survey();
     for (point, _) in site.tiles() {
         let Some(at) = world
             .atlas
@@ -542,12 +547,7 @@ fn fits_ground(world: &RegionalWorld, site: FringeSite) -> bool {
         else {
             return false;
         };
-        if world.site_tile(point, at.elevation_m).is_some()
-            || world
-                .farmsteads
-                .as_ref()
-                .is_some_and(|farms| farms.tile(point).is_some())
-        {
+        if !clear(point) {
             return false;
         }
         let old = world.compose(point, at, None);

@@ -804,7 +804,7 @@ mod tests {
 
     #[test]
     fn site_oracle_validates_citadel_and_regional_worlds_with_zero_overlaps_and_sub_2mm_clip() {
-        let w215 = RegionalWorld::new(42).expect("v215 world");
+        let w215 = crate::surveys::current(42);
         let rep215 = w215.site_oracle();
         assert!(rep215.validate().is_ok(), "v215 oracle failed: {rep215:?}");
         assert_eq!(rep215.structural_overlaps.len(), 0);
@@ -814,7 +814,7 @@ mod tests {
         assert!(!rep215.slope_sites.is_empty());
         assert!(!rep215.crate_displays.is_empty());
 
-        let w300 = RegionalWorld::new_v2(42).expect("v300 world");
+        let w300 = crate::surveys::version(42, crate::PCG_V2_REGION_GENERATOR_VERSION);
         let rep300 = w300.site_oracle();
         assert!(rep300.validate().is_ok(), "v300 oracle failed: {rep300:?}");
 
@@ -853,7 +853,7 @@ mod tests {
 
     #[test]
     fn site_oracle_rejects_defective_truss_or_clip_or_overlap() {
-        let w = RegionalWorld::new(42).expect("v215 world");
+        let w = crate::surveys::current(42);
         let mut bad = w.site_oracle().clone();
         bad.max_ground_clip_mm = 2.5;
         assert!(bad.validate().is_err());

@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, f32::consts::FRAC_PI_2};
+use std::f32::consts::FRAC_PI_2;
 
 use crate::Point;
 
@@ -175,31 +175,40 @@ impl Circuit {
         ground: &mut impl FnMut(Point) -> Option<u16>,
     ) -> Option<Vec<Point>> {
         // Successive 1/8-m index samples and 0.13 m padded half extents cover translation and rotation.
-        let mut sweep = BTreeSet::new();
         let center = self.pose(index, 0.0).center;
         let datum = grade(
             world,
             Point::new(center[0].round() as i32, center[1].round() as i32),
         )?;
-        let rad = self.half_length.ceil() as i32 + 1;
-        for step in 0..=8 {
+        // Enclose the same nine poses in circuit-local metres. Test each
+        // tile once, in Point order, so overlapping samples need no set.
+        let poses: [_; 9] = std::array::from_fn(|step| {
             let pose = self.local_pose(index as f32 + self.berth_advance + step as f32 / 8.0);
-            let [x, y] = pose.center.map(|value| value.round() as i32);
-            for dy in -rad..=rad {
-                for dx in -rad..=rad {
-                    if overlaps(pose, [x + dx, y + dy], self.half_length, self.half_width) {
-                        let p = Point::new(self.origin.x + x + dx, self.origin.y + y + dy);
-                        if !sweep.contains(&p) {
-                            if ground(p)?.abs_diff(datum) > 1 {
-                                return None;
-                            }
-                            sweep.insert(p);
-                        }
+            Envelope::new(pose, self.half_length, self.half_width)
+        });
+        let mut low = [i32::MAX; 2];
+        let mut high = [i32::MIN; 2];
+        for body in &poses {
+            for axis in 0..2 {
+                let center = body.pose.center[axis];
+                let radius = body.reach[axis];
+                low[axis] = low[axis].min((center - radius).floor() as i32);
+                high[axis] = high[axis].max((center + radius).ceil() as i32);
+            }
+        }
+        let mut sweep = Vec::new();
+        for x in low[0]..=high[0] {
+            for y in low[1]..=high[1] {
+                if poses.iter().any(|body| body.overlaps([x, y])) {
+                    let point = Point::new(self.origin.x + x, self.origin.y + y);
+                    if ground(point)?.abs_diff(datum) > 1 {
+                        return None;
                     }
+                    sweep.push(point);
                 }
             }
         }
-        Some(sweep.into_iter().collect())
+        Some(sweep)
     }
 }
 
@@ -224,16 +233,39 @@ fn arc(
     }
 }
 
-fn overlaps(pose: BusPose, tile: [i32; 2], half_length: f32, half_width: f32) -> bool {
-    let [fx, fy] = pose.forward;
-    let right = [-fy, fx];
-    let x = tile[0] as f32 - pose.center[0];
-    let y = tile[1] as f32 - pose.center[1];
-    let cell_radius = 0.5 * (fx.abs() + fy.abs());
-    x.abs() < 0.5 + half_length * fx.abs() + half_width * right[0].abs()
-        && y.abs() < 0.5 + half_length * fy.abs() + half_width * right[1].abs()
-        && (x * fx + y * fy).abs() < half_length + cell_radius
-        && (x * right[0] + y * right[1]).abs() < half_width + cell_radius
+/// Separating-axis limits against a unit road tile. Both limits are
+/// constant over all candidate tiles at this pose.
+struct Envelope {
+    pose: BusPose,
+    reach: [f32; 2],
+    along: f32,
+    across: f32,
+}
+
+impl Envelope {
+    fn new(pose: BusPose, half_length: f32, half_width: f32) -> Self {
+        let [x, y] = pose.forward.map(f32::abs);
+        let tile = 0.5 * (x + y);
+        Self {
+            pose,
+            reach: [
+                0.5 + half_length * x + half_width * y,
+                0.5 + half_length * y + half_width * x,
+            ],
+            along: half_length + tile,
+            across: half_width + tile,
+        }
+    }
+
+    fn overlaps(&self, [x, y]: [i32; 2]) -> bool {
+        let [fx, fy] = self.pose.forward;
+        let dx = x as f32 - self.pose.center[0];
+        let dy = y as f32 - self.pose.center[1];
+        dx.abs() < self.reach[0]
+            && dy.abs() < self.reach[1]
+            && (dx * fx + dy * fy).abs() < self.along
+            && (dx * -fy + dy * fx).abs() < self.across
+    }
 }
 
 #[cfg(test)]

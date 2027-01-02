@@ -61,8 +61,11 @@ fn ease(t: f32) -> f32 {
 
 pub(crate) const STOP_SECONDS: f32 = 0.34;
 // A loaded boot can pass under the other hip on a tight turn.
-const CROSSOVER: f32 = 0.21;
-const BACK: f32 = 0.45;
+const CROSSOVER: f32 = 0.24;
+// Start a shorter step before the heel exhausts the extra reach
+// available while rolling over the ball of the foot.
+const SHORTEN_AT: f32 = 0.45;
+const BACK: f32 = 0.49;
 // Let the foot roll through a small error in the surveyed grade.
 const TOLERANCE: f32 = 0.012;
 // Keep small adjustments inside the same soft limit as the stance.
@@ -84,9 +87,17 @@ impl Frame {
             let phase = self.phase[i];
             let swing = transfer(phase, stride.run);
             let strike = phase < old.phase[i] && old.paused == 0.;
+            // In the contact frame the stride curve has already accounted
+            // for forward travel. Rotate the mark through the same turn as
+            // the body and undo only the residual sliding on the floor.
+            let drift = |pivot: f32| {
+                let mark = old.soles[i].xz() + Vec2::Y * pivot;
+                (turn.rotate(mark) - mark - delta + Vec2::Y * distance)
+                    * (1. - stride.run)
+                    * stride.blend
+            };
             let mut wanted = if strike {
-                // Keep the final correction through heel strike.
-                home + old.correction[i]
+                home + old.correction[i] + drift(Rocker::HEEL)
             } else if swing > 0. {
                 // Lead with the free foot. Aim the next heel along
                 // the path while the torso catches up.
@@ -97,13 +108,8 @@ impl Frame {
                 let gain = 1. - keep.min(1.);
                 let prior = old.correction[i];
                 let adjust = ((aim - prior) * gain).clamp_length_max(dt * 1.45);
-                // The rear toes still bear weight at the start of transfer.
-                // Keep the ball planted through the turn, subtracting the
-                // forward travel already accounted for by the stride curve.
-                let ball = old.soles[i].xz() + Vec2::Y * Rocker::BALL;
-                let drift = turn.rotate(ball) - ball - delta + Vec2::Y * distance;
-                let hold = (1. - ease(swing * 6.)) * (1. - stride.run) * stride.blend;
-                home + prior + adjust + drift * hold
+                // The rear toes still bear weight as the heel lifts.
+                home + prior + adjust + drift(Rocker::BALL) * (1. - ease(swing * 6.))
             } else {
                 let pivot = Vec2::Y * Rocker::pivot(phase, stride.run);
                 let mut planted = turn.rotate(old.soles[i].xz() + pivot) - delta - pivot;
@@ -121,27 +127,27 @@ impl Frame {
             let sign = if i == 0 { 1. } else { -1. };
             // Ease the last few centimetres of a correction. Hitting a
             // rigid limit here would snap a loaded knee and lift the hip.
-            let limit = |previous: f32, target: f32, edge: f32| {
-                let start = edge + MARGIN;
+            let limit = |previous: f32, target: f32, edge: f32, margin: f32| {
+                let start = edge + margin;
                 if target >= previous || target >= start {
                     return target;
                 }
                 // Only the remaining part of a step inside the margin
                 // feels the limit. A long frame can cross it in one go.
                 let a = previous.min(start);
-                edge + (a - edge) * ((target - a) / MARGIN).exp()
+                edge + (a - edge) * ((target - a) / margin).exp()
             };
             let previous = old.soles[i];
             if wanted.y < home.y {
-                wanted.y = limit(previous.z, wanted.y, -BACK);
+                wanted.y = limit(previous.z, wanted.y, -BACK, 2. * MARGIN);
             }
             wanted.y = wanted.y.clamp(home.y.min(-BACK), home.y.max(0.36));
-            let across = limit(sign * previous.x, sign * wanted.x, -CROSSOVER);
+            let across = limit(sign * previous.x, sign * wanted.x, -CROSSOVER, MARGIN);
             // An outside leg may already be wide to clear its neighbour.
             // Let it return under its own weight instead of clamping it
             // back to the limit for an unimpeded step in a single frame.
             let reach = 0.31_f32.max(sign * previous.x);
-            let eased = -limit(-sign * previous.x, -across, -reach);
+            let eased = -limit(-sign * previous.x, -across, -reach, MARGIN);
             wanted.x = sign * eased.clamp(-CROSSOVER, reach);
             self.correction[i] = wanted - home;
             *foot = Vec3::new(wanted.x, foot.y, wanted.y);
@@ -166,12 +172,7 @@ impl Frame {
     // If the planted foot is under the other hip at a corner, land
     // wide first. Transfer weight, then bring the wide shoe in last.
     fn close(&mut self, old: Self, dt: f32) {
-        // A broad velocity peak keeps the short final steps from snapping.
-        // Integral of 7/6 * (1 - (2t - 1)^6), at rest at both ends.
-        let glide = |t: f32| {
-            let x = 2. * t.clamp(0., 1.) - 1.;
-            0.5 + (7. * x - x.powi(7)) / 12.
-        };
+        let glide = |u| super::glide(u, 0.18);
         self.paused = (old.paused + dt).min(STOP_SECONDS);
         self.phase = old.phase;
         let first = usize::from(old.phase[0] < 0.5);
@@ -187,11 +188,14 @@ impl Frame {
             old.gather
         };
         let reach = (self.gather / (gap + CROSSOVER - width)).sqrt().min(1.);
-        let first_landing = 0.16 - 0.015 * reach;
-        let last = STOP_SECONDS - 0.062 * reach;
+        // Let both boots carry weight between ordinary steps.
+        // A wide crossing needs that time for the final inward step.
+        let first_landing = 0.144 - 0.018 * reach;
+        let release = first_landing + 0.026 * (1. - reach);
+        let last = STOP_SECONDS - 0.072 * reach;
         for i in 0..2 {
             let (start, end, x, lift) = if i != first {
-                (first_landing, last, -sign * width, 0.044)
+                (release, last, -sign * width, 0.044)
             } else if self.paused > last {
                 (last, STOP_SECONDS, sign * width, 0.015 * reach)
             } else {
@@ -266,7 +270,7 @@ impl Tracks {
         let foot = old.soles[i].xz() + pivot;
         let along = Vec2::from_angle(heading - old.yaw).rotate(foot).y - pivot.y;
         let remaining = (path::support_fraction(stride.run) - phase) * stride.length;
-        let excess = (remaining - along - BACK - TOLERANCE).max(0.);
+        let excess = (remaining - along - SHORTEN_AT - TOLERANCE).max(0.);
         // A heel near its soft limit can roll through the step at
         // normal cadence. Shorten only when that margin runs out.
         let pressure = ease((excess - MARGIN) / MARGIN);

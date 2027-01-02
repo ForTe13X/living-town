@@ -69,7 +69,9 @@ impl AgentRoutineState {
         };
         let spec = atomic_spec(active.kind);
         // The physical job generates one dose of exertion every four minutes.
-        if self.active_shift.is_none() || active.remaining_ticks.is_multiple_of(4) {
+        if spec.working_tick(active)
+            && (self.active_shift.is_none() || active.remaining_ticks.is_multiple_of(4))
+        {
             needs.apply(spec.need_deltas_per_tick);
         }
         if active.allows_concurrent_media && self.media.channel != MediaChannel::None {

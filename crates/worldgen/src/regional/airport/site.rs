@@ -44,33 +44,35 @@ pub(super) fn fit(world: &RegionalWorld) -> Vec<AirportTerminal> {
     ];
     for _ in 0..2 {
         for (tier, remaining) in &mut searches {
-            while !remaining.is_empty() {
-                let size = remaining.len().min(128);
-                let winner = remaining[..size].par_iter().enumerate().find_map_first(
-                    |(index, &frontage)| {
-                        if accepted
-                            .iter()
-                            .any(|s| s.municipality == frontage.municipality)
-                        {
-                            return None;
-                        }
-                        let site = SiteFit::at(world, frontage, *tier)?;
-                        if accepted.iter().any(|s| s.bounds.intersects(site.bounds)) {
-                            return None;
-                        }
-                        Some((index, site))
-                    },
-                );
-                if let Some((index, site)) = winner {
-                    accepted.push(site.materialize(
-                        *tier,
-                        remaining[index].municipality,
-                        world.features().real_scale_buildings,
-                    ));
-                    *remaining = &remaining[index + 1..];
-                    break;
-                }
-                *remaining = &remaining[size..];
+            // Keep winner order independent of scheduling. Grow each
+            // search window when early sites fail, so a long unsuccessful
+            // search needn't stop at a barrier every 128 frontages.
+            let winner = remaining
+                .par_iter()
+                .enumerate()
+                .by_exponential_blocks()
+                .find_map_first(|(index, &frontage)| {
+                    if accepted
+                        .iter()
+                        .any(|s| s.municipality == frontage.municipality)
+                    {
+                        return None;
+                    }
+                    let site = SiteFit::at(world, frontage, *tier)?;
+                    if accepted.iter().any(|s| s.bounds.intersects(site.bounds)) {
+                        return None;
+                    }
+                    Some((index, site))
+                });
+            if let Some((index, site)) = winner {
+                accepted.push(site.materialize(
+                    *tier,
+                    remaining[index].municipality,
+                    world.features().real_scale_buildings,
+                ));
+                *remaining = &remaining[index + 1..];
+            } else {
+                *remaining = &[];
             }
         }
     }
@@ -160,9 +162,7 @@ struct SiteFit {
 
 impl SiteFit {
     fn at(world: &RegionalWorld, candidate: Frontage, tier: AirportTier) -> Option<Self> {
-        if !world.atlas().county_road(candidate.county)
-            || world.tile(candidate.county).terrain != Terrain::Road
-        {
+        if !world.atlas().county_road(candidate.county) {
             return None;
         }
         let frame = Frame {
@@ -199,9 +199,20 @@ impl SiteFit {
             end: frame.at(length / 2 - 1, runway_axis),
             width_metres: width,
         };
-        // Reject wet, occupied, or over-relief candidates before walking all reserved cells at metre resolution.
-        let mut coarse_field = (u16::MAX, 0u16);
+        // Check the runway thresholds first. A long strip often rules out
+        // a site on grade alone. Keep these samples inside the exact
+        // runway footprint, and include them in the later survey.
         let mut coarse_runway = (u16::MAX, 0u16);
+        for x in [-length / 2, length / 2 - 1, 0, -length / 4, length / 4] {
+            for z in [runway_axis, strip.0, strip.1] {
+                let h = pasture(world.atlas(), frame.at(x, z))?;
+                coarse_runway = (coarse_runway.0.min(h), coarse_runway.1.max(h));
+                if coarse_runway.1 - coarse_runway.0 > RUNWAY_RELIEF {
+                    return None;
+                }
+            }
+        }
+        let mut coarse_field = coarse_runway;
         for x in (reserve.0..=reserve.1).step_by(24).chain([reserve.1]) {
             let in_runway_x = (-length / 2..length / 2).contains(&x);
             for z in (RESERVED_DEPTH.0..=reserved_depth_hi)
@@ -219,6 +230,9 @@ impl SiteFit {
                     return None;
                 }
             }
+        }
+        if world.tile(candidate.county).terrain != Terrain::Road {
+            return None;
         }
         let half = tier.half_width_for(real_buildings);
         let depth = tier.depth_for(real_buildings);

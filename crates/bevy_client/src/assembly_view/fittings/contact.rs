@@ -38,9 +38,70 @@ impl BodyContact {
     /// Dining hands can reach for the table after the final step.
     pub(crate) const SEAT_LANDING: f32 = 0.67;
 
+    #[cfg(test)]
+    pub(crate) fn washroom_seats() -> [Self; 2] {
+        use worldgen::furnishing::service::WashFitting;
+        let tile = Point::new(0, 0);
+        let aisle = Point::new(0, 1);
+        [WashFitting::Toilet, WashFitting::Combined].map(|model| {
+            let mut seat = washroom::fitting(tile, aisle, model);
+            seat.frame.origin += run::delta(aisle, tile);
+            seat.contact(Site::Grid(tile), 1).expect("seated contact")
+        })
+    }
+
     pub fn horizontal(self) -> Vec3 {
         self.offset.with_y(0.)
     }
+    /// Midpoint of the feet of a loose chair, relative to the operator.
+    pub(crate) fn chair_feet(self, user: sandbox_world::routines::FixtureUse) -> Option<Vec3> {
+        use super::dining::SeatTransfer;
+        let travel = self.backrest?.pull * SeatTransfer::extension(SeatTransfer::phase(user));
+        let forward = Quat::from_rotation_y(self.yaw) * Vec3::Z;
+        Some(self.horizontal() - forward * travel)
+    }
+
+    /// The free aisle determines the operator's side of a movable chair.
+    pub(crate) fn seat_side(
+        self,
+        world: &Sandbox,
+        user: sandbox_world::routines::FixtureUse,
+    ) -> f32 {
+        if self.backrest.is_some() {
+            let from = world.agent_position(user.actor).point;
+            let across = Quat::from_rotation_y(self.yaw) * Vec3::X;
+            let offset = -self.horizontal().dot(across);
+            // Use the side already in the aisle. From directly behind,
+            // choose the side with more passage along the installed seat.
+            if offset.abs() > 0.18 {
+                offset.signum()
+            } else {
+                let clearance = |sign: f32| {
+                    let delta = across * sign;
+                    let dx = delta.x.round() as i32;
+                    let dy = delta.z.round() as i32;
+                    [from, user.at.point]
+                        .into_iter()
+                        .filter(|&p| {
+                            let next = worldgen::Point::new(p.x + dx, p.y + dy);
+                            match world.active_non_grid_fixtures() {
+                                Some(floor) => floor.allows_step(user.at.level, p, next),
+                                None => world.actor_step_cost(user.actor, p, next, next).is_some(),
+                            }
+                        })
+                        .count()
+                };
+                if clearance(-1.) > clearance(1.) {
+                    -1.
+                } else {
+                    1.
+                }
+            }
+        } else {
+            1.
+        }
+    }
+
     pub fn watching(self) -> Option<(f32, f32)> {
         let d = Quat::from_rotation_y(-self.yaw)
             * (self.picture?.1 - self.horizontal() - Vec3::Y * 1.28);
@@ -82,10 +143,7 @@ impl Fitted {
             sleep: purpose == models::Purpose::Sleep,
             food: self.food_point(),
             backrest: self.model.chair.map(|c| Backrest {
-                grips: c.grips.map(|g| {
-                    self.frame
-                        .point(self.scale * Vec3::from_array(g.map(f32::from)) * MM)
-                }),
+                grips: c.fitted_grips(self),
                 pull: f32::from(c.pull) * MM,
             }),
             picture: None,

@@ -46,10 +46,40 @@ fn meadow_gpu_tracks_habitat_and_rebasing() {
     const CASES_PER_ROW: usize = 16;
     const GROUND: usize = 6 * 4;
     const ROW: usize = CASES_PER_ROW * GROUND;
-    let samples = run(&src, 6 * CASES_PER_ROW * (GROUND + 4 + 4 + 4));
+    let samples = run(&src, 6 * CASES_PER_ROW * (GROUND + 4 * 4));
     let (data, rest) = samples.split_at(6 * ROW);
     let (profiles, rest) = rest.split_at(6 * CASES_PER_ROW * 4);
-    let (widths, motion) = rest.split_at(6 * CASES_PER_ROW * 4);
+    let (widths, rest) = rest.split_at(6 * CASES_PER_ROW * 4);
+    let (motion, prints) = rest.split_at(6 * CASES_PER_ROW * 4);
+    // Same rolling shoe in two render origins per slope. Check pressure
+    // on both sides of the sole, no response to an airborne boot, no
+    // doubled compression where a shoe overlaps its previous impression.
+    for (row, line) in prints.chunks_exact(CASES_PER_ROW * 4).enumerate() {
+        for (i, values) in line.chunks_exact(4).enumerate() {
+            let [lean, dy, air, toe]: [f32; 4] = values.try_into().unwrap();
+            assert_eq!(air, 0.);
+            assert_eq!(toe, 1.);
+            if !(2..=12).contains(&i) || i == 7 || row >= 4 {
+                assert!(
+                    lean.abs() < 1e-5 && dy.abs() < 1e-5,
+                    "{row} {i}: {values:?}"
+                );
+            } else {
+                assert!(lean * (i as f32 - 7.) > 0.);
+                assert!((-0.365..0.).contains(&dy));
+            }
+            if i == 8 && row < 2 {
+                assert!(dy < -0.35 && lean > 0.07, "{values:?}");
+            }
+            let at = i * 4;
+            if row % 2 == 1 {
+                let prev = (row - 1) * CASES_PER_ROW * 4 + at;
+                for (a, b) in values.iter().zip(&prints[prev..prev + 4]) {
+                    assert!((a - b).abs() < 1e-5);
+                }
+            }
+        }
+    }
 
     // Alternating coarse and fine tips under six snow depths. A buried
     // blade moves below the surface as a whole, including its root.
@@ -242,6 +272,7 @@ struct Observations {
     profiles: array<vec4<f32>, 96>,
     widths: array<vec4<f32>, 96>,
     motion: array<vec4<f32>, 96>,
+    prints: array<vec4<f32>, 96>,
 };
 @group(0) @binding(0) var<storage, read_write> observations: Observations;
 
@@ -331,5 +362,16 @@ fn measure(@builtin(local_invocation_id) id: vec3<u32>) {
     let distant = blade_motion(60., bend, rise, 1., pack);
     let middle = blade_motion(16., bend, rise, 1., pack);
     observations.motion[index] = vec4(close_blade.y, close_blade.x, distant.y, middle.w);
+    let axis = vec3<f32>(-shift.x, 0., -shift.y);
+    let heel = vec4<f32>(axis + vec3(0.,0.,-0.1),1.);
+    let ball = vec4<f32>(axis + vec3(0.,0.,0.1),1.);
+    let lifted = heel + vec4(0.,0.22,0.,0.);
+    let soil = axis + vec3<f32>(0.05 * (f32(i)-7.),0.,0.);
+    let contact = shoe_load(soil, heel, ball);
+    let air = shoe_load(heel.xyz, lifted, ball);
+    let toe = shoe_load(ball.xyz, lifted, ball);
+    let stem = select(0.40,-0.40,i%2u==0u) * select(1.,0.,i==7u);
+    let bent = flatten_blade(vec4(0.,-min(abs(stem),0.2*f32(id.y/2u)),0.,0.),stem,contact,contact,air,air);
+    observations.prints[index]=vec4(bent.x, bent.y + min(abs(stem),0.2*f32(id.y/2u)),air.z,toe.z);
 }
 "#;

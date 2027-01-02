@@ -65,7 +65,7 @@ impl Supply {
             return false;
         }
         let via_restroom = u64::from(relief)
-            + u64::from(atomic_spec(AtomicKind::UseToilet).duration_ticks)
+            + u64::from(atomic_spec(AtomicKind::UseToilet).fixture_ticks())
             + u64::from(approach::fixture_ticks(restroom, source));
         let deadline = needs.thirst_deadline();
         deadline <= via_restroom

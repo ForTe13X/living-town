@@ -1787,7 +1787,7 @@ mod tests {
 
         // Verify against a real seeded RegionAtlas across sampled macro-bins that every point
         // inside `[padded_min, padded_max]` belongs to `halo_owner_ids`.
-        let world = RegionalWorld::new_v2(42).expect("v300 world");
+        let world = crate::surveys::version(42, crate::PCG_V2_REGION_GENERATOR_VERSION);
         let real_settlements = world.atlas().settlements();
         for by in (-20..20).step_by(7) {
             for bx in (-15..15).step_by(5) {

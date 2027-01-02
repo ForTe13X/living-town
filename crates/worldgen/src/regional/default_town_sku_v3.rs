@@ -1498,7 +1498,7 @@ mod tests {
 
     #[test]
     fn lazy_sku_atlas_generates_profiles_beyond_initial_24_towns() {
-        let world = RegionalWorld::new_v2(42).expect("v300 world");
+        let world = crate::surveys::version(42, crate::PCG_V2_REGION_GENERATOR_VERSION);
         let atlas = world.default_town_sku_atlas();
         let beyond = world
             .atlas()

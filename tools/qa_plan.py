@@ -2,7 +2,7 @@
 
 Libtest accepts a union of substring filters. A test matching two filters
 runs once, and still supplies evidence for both. The workspace mode runs
-all debug targets once, plus any explicitly requested release telemetry.
+all debug targets once. Only the timing benchmarks require a release build.
 """
 
 from __future__ import annotations
@@ -23,6 +23,10 @@ class StepSpec:
     metric_tag: str = ""
 
     def child_env(self, env: dict[str, str], *, windows: bool) -> dict[str, str]:
+        if self.step_id == "workspace" and self.metric_tag:
+            # The client emits its own measurements. Keep ordinary libtest
+            # output captured, including debug timings from the simulation.
+            env = {**env, "SL_QA_WORKSPACE_METRICS": "1"}
         # Each Windows workspace linker maps another multi-GiB game
         # library. Bound concurrent links without serializing the tests
         # or the simulation workers, including for --workers > 3.
@@ -197,6 +201,7 @@ def build_verify_steps(
                     "--format=pretty",
                 ],
                 timeout_s=8 * 3600,
+                metric_tag="QA_T1_METRIC" if tier >= 1 else "",
             )
         )
         # Discovery descends into Python packages only. Houdini and the
@@ -236,10 +241,7 @@ def build_verify_steps(
             )
         )
         if tier >= 1:
-            client = ("advanced_critic_gates_g1_g8", "headless_plugins")
-            # Tier 2 executes the same consolidated telemetry test in release.
-            if tier == 1:
-                client += (_CLIENT_METRICS,)
+            client = ("advanced_critic_gates_g1_g8", "headless_plugins", _CLIENT_METRICS)
             steps.extend(
                 (
                     _tests(1, "worldgen", filters=_ROADS),
@@ -276,12 +278,9 @@ def build_verify_steps(
         )
     )
     if tier >= 2:
-        steps.extend(
-            (
-                _tests(2, "sandbox_world", targets=(_ROOFLINE,), release=True),
-                _tests(2, "bevy_client", targets=(_CLIENT_METRICS,), release=True),
-            )
-        )
+        # The client checks packed sizes, numerical agreement and movie
+        # state. Its tier 1 run above already supplies every measurement.
+        steps.append(_tests(2, "sandbox_world", targets=(_ROOFLINE,), release=True))
     return steps
 
 

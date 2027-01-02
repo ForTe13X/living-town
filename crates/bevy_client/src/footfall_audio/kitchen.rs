@@ -22,13 +22,17 @@ pub enum Kitchen {
     SpoonB,
     SpoonC,
     SpoonD,
+    DrawChair,
+    SlideIn,
+    SlideOut,
+    TuckChair,
 }
 
 impl Kitchen {
     const FRY: [Self; 4] = [Self::FryA, Self::FryB, Self::FryC, Self::FryD];
     const SIMMER: [Self; 4] = [Self::SimmerA, Self::SimmerB, Self::SimmerC, Self::SimmerD];
     const SPOON: [Self; 4] = [Self::SpoonA, Self::SpoonB, Self::SpoonC, Self::SpoonD];
-    pub(super) const ALL: [Self; 15] = [
+    pub(super) const ALL: [Self; 19] = [
         Self::Open,
         Self::Packet,
         Self::Close,
@@ -44,6 +48,10 @@ impl Kitchen {
         Self::SpoonB,
         Self::SpoonC,
         Self::SpoonD,
+        Self::DrawChair,
+        Self::SlideIn,
+        Self::SlideOut,
+        Self::TuckChair,
     ];
 }
 
@@ -71,6 +79,9 @@ impl Listener {
             MealContact::Take => station_pose(world)?.hands[1],
             MealContact::Heat { .. } => station_pose(world)?.hob?,
             MealContact::Scoop => eating_for(world, id)?.bowl,
+            MealContact::Chair { .. } => {
+                crate::assembly_view::body_contact_for(world, id)?.chair_feet(action?)?
+            }
         };
         Some(SpatialInteractionCue {
             cue: Cue::Kitchen(cue),
@@ -116,6 +127,12 @@ impl Listener {
             MealContact::Opening => Some(Kitchen::Open),
             MealContact::Take => Some(Kitchen::Packet),
             MealContact::Closing => Some(Kitchen::Close),
+            MealContact::Chair { seated, leaving } => Some(match (seated, leaving) {
+                (false, false) => Kitchen::DrawChair,
+                (true, false) => Kitchen::SlideIn,
+                (true, true) => Kitchen::SlideOut,
+                (false, true) => Kitchen::TuckChair,
+            }),
             MealContact::Scoop => {
                 let cue = Kitchen::SPOON[self.bite];
                 self.bite = (self.bite + 1) % Kitchen::SPOON.len();
@@ -217,16 +234,51 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(
                     sounds,
-                    Kitchen::SPOON
-                        .iter()
-                        .copied()
-                        .cycle()
-                        .take(bites)
+                    [Kitchen::DrawChair, Kitchen::SlideIn]
+                        .into_iter()
+                        .chain(Kitchen::SPOON.into_iter().cycle().take(bites))
+                        .chain([Kitchen::SlideOut, Kitchen::TuckChair])
                         .collect::<Vec<_>>(),
                     "{ticks} ticks at {hz} Hz"
                 );
             }
         }
+    }
+
+    #[test]
+    fn only_a_loose_chair_moves_and_a_held_pull_is_not_a_second_drag() {
+        use crate::assembly_view::{Eating, SeatTransfer};
+        let owner = (AgentId(3), 0);
+        let task = MealTask::Eat(ItemKind::PreparedBreakfast);
+        let held = lease(task, 0.706);
+        let mut listener = Listener::default();
+        assert_eq!(listener.advance(owner, None, 0.), None);
+        assert_eq!(
+            listener.advance(owner, Some(held), 1.),
+            Some(Kitchen::DrawChair)
+        );
+        assert_eq!(listener.advance(owner, Some(held), 4.), None);
+        assert_eq!(listener.advance((owner.0, 1), Some(held), 5.), None);
+        assert_eq!(listener.advance((AgentId(9), 1), Some(held), 6.), None);
+        let fraction = SeatTransfer::extension(SeatTransfer::phase(held));
+        assert!(fraction > 0. && fraction < 1.);
+        let mut moving = 0;
+        let mut fixed = 0;
+        for seat in Eating::places() {
+            match seat.backrest {
+                Some(rail) => {
+                    let feet = seat.chair_feet(held).expect("moving chair");
+                    assert_eq!(feet.y, 0.);
+                    assert!((feet.distance(seat.horizontal()) - rail.pull * fraction).abs() < 1e-5);
+                    moving += 1;
+                }
+                None => {
+                    assert!(seat.chair_feet(held).is_none());
+                    fixed += 1;
+                }
+            }
+        }
+        assert!(moving > 0 && fixed > 0);
     }
 
     #[test]

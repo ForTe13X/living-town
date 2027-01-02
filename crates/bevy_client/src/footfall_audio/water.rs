@@ -4,7 +4,10 @@ use super::{Cue, Expedition, SpatialInteractionCue, foley::SectionClock};
 use bevy::prelude::Vec3;
 use sandbox_world::{
     agents::AgentId,
-    routines::{FixtureUse, WashOutlet, atomic::ShowerPhase},
+    routines::{
+        FixtureUse, WashOutlet,
+        atomic::{AtomicKind, ShowerPhase},
+    },
 };
 use worldgen::{Point, storeys::StoreyPosition};
 
@@ -50,6 +53,27 @@ struct Stream {
     outlet: WashOutlet,
     clock: SectionClock,
     second: bool,
+    hands: Option<(AtomicKind, f32)>,
+}
+
+impl Stream {
+    // The hand motion advances with the actor, while the water runs in real
+    // time. A load after the first stroke must not replay the pump.
+    fn scrub(&mut self, user: FixtureUse, soap: impl FnOnce() -> bool) -> Option<Cue> {
+        if self.outlet != WashOutlet::Basin {
+            return None;
+        }
+        let phase = user.timing.fraction();
+        let (activity, before) = self.hands.replace((user.activity, phase))?;
+        if activity != user.activity || before >= 0.14 || !(0.14..0.55).contains(&phase) {
+            return None;
+        }
+        match activity {
+            AtomicKind::WashHands if soap() => Some(Cue::SoapLatherBubbles),
+            AtomicKind::BrushTeeth => Some(Cue::BrushTeeth),
+            _ => None,
+        }
+    }
 }
 
 /// A signed crossing can be resumed halfway through either leg. Remember
@@ -87,6 +111,28 @@ pub(super) struct Listener {
 
 impl Listener {
     pub(super) fn listen(
+        &mut self,
+        expedition: &Expedition,
+        action: Option<FixtureUse>,
+        now: f64,
+        out: &mut Vec<SpatialInteractionCue>,
+    ) {
+        out.extend(self.valve(expedition, action, now));
+        if let Some(user) = action
+            && let Some(stream) = &mut self.stream
+            && let Some(cue) = stream.scrub(user, || expedition.world.can_lather(user))
+            && let Some((origin, point)) = self.source
+        {
+            out.push(SpatialInteractionCue {
+                cue,
+                world_pos: crate::ground_rel(origin, expedition.render_origin) + point,
+                enclosure: Some(0.74),
+                transmission: 1.,
+            });
+        }
+    }
+
+    fn valve(
         &mut self,
         expedition: &Expedition,
         action: Option<FixtureUse>,
@@ -200,6 +246,7 @@ impl Listener {
                 outlet,
                 clock: SectionClock::started(now),
                 second: changed,
+                hands: None,
             });
             return Some(match (outlet, changed) {
                 (WashOutlet::Shower, false) => Wash::ShowerOn,
@@ -225,10 +272,7 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sandbox_world::{
-        ai::affordances::AffordanceKind,
-        routines::atomic::{ActionTime, AtomicKind},
-    };
+    use sandbox_world::{ai::affordances::AffordanceKind, routines::atomic::ActionTime};
     use std::time::Duration;
     use worldgen::Point;
 
@@ -284,6 +328,36 @@ mod tests {
                 ],
                 "at {hz} Hz"
             );
+        }
+    }
+    #[test]
+    fn the_first_wet_stroke_follows_progress_even_while_the_tap_loops() {
+        for (activity, stocked, expected) in [
+            (AtomicKind::WashHands, true, Some(Cue::SoapLatherBubbles)),
+            (AtomicKind::WashHands, false, None),
+            (AtomicKind::BrushTeeth, false, Some(Cue::BrushTeeth)),
+            (AtomicKind::DrinkWater, true, None),
+        ] {
+            let mut listener = Listener::default();
+            let mut strikes = Vec::new();
+            for (i, ms) in [0, 200, 200, 850, 850, 1050, 2000, 3400]
+                .into_iter()
+                .enumerate()
+            {
+                let mut user = claim(ms);
+                user.service = AffordanceKind::Vanity;
+                user.activity = activity;
+                let epoch = u64::from(i >= 6);
+                listener.advance((user.actor, epoch), Some(user), i as f64);
+                strikes.extend(
+                    listener
+                        .stream
+                        .as_mut()
+                        .expect("tap")
+                        .scrub(user, || stocked),
+                );
+            }
+            assert_eq!(strikes, expected.into_iter().collect::<Vec<_>>());
         }
     }
 

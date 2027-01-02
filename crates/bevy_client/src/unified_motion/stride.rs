@@ -24,6 +24,20 @@ pub(crate) struct Swing {
     pub curl: f32,
     pub gather: f32,
 }
+impl Swing {
+    /// An unloaded arm hangs partly under gravity as the trunk banks
+    /// or brakes. Open both elbows a little on harder changes of course
+    /// so the trailing fingertips clear the rotating hip and coat.
+    pub fn counter_lean(mut self, right: bool, pitch: f32, bank: f32) -> Self {
+        let side = if right { -1. } else { 1. };
+        let room = bank * bank + pitch * pitch;
+        let hang =
+            Quat::from_rotation_z(side * room - 0.65 * bank) * Quat::from_rotation_x(-0.4 * pitch);
+        self.upper = hang * self.upper;
+        self.lower = hang * self.lower;
+        self
+    }
+}
 
 /// Shoulder orientation in the walking frame. The chest starts to
 /// rotate before the wrist changes direction, then inclines toward
@@ -95,23 +109,25 @@ impl SwingCycle {
         let run = sprint * w;
         let phase = std::f32::consts::TAU * (progress - 0.085 * run);
         let walk = w - run;
-        let wave = -side * (phase - 0.06).cos();
-        let follow = -side * (phase - 0.51).cos();
+        // The shoulder leads contact at a walk. The forearm is still
+        // flexing as the elbow starts back. Running shortens that delay.
+        let wave = -side * (phase + 0.14 * walk - 0.06).cos();
+        let follow = -side * (phase - 0.28 * walk - 0.51).cos();
         let trail = -side * phase.sin();
-        let pitch = -0.055 - 0.126 * walk - 0.293 * run + wave * (0.306 * walk + 0.64 * run);
+        let pitch = -0.055 - 0.068 * walk - 0.293 * run + wave * (0.323 * walk + 0.64 * run);
         // Pick up the forearm as the hand passes the hip. Let it uncurl
         // gradually during the return instead of moving as one straight rod.
         let bend = 0.27
-            + 0.181 * walk
+            + 0.133 * walk
             + 0.792 * run
-            + (0.156 * walk + 0.232 * run) * follow
-            + 0.049 * walk * (2. * phase - 0.4).sin();
+            + (0.151 * walk + 0.232 * run) * follow
+            + 0.025 * walk * (2. * phase - 0.4).sin();
         // Let the wrist pass the front of the garment before reaching across
         // the body. At the back of the swing the forearm still points forward
         // during a run, so its angle alone cannot tell when to turn inwards.
         let fore = pitch + bend;
         let reach = 0.25 * pitch.sin() + 0.242 * fore.sin();
-        let weight = ((reach - 0.12) / 0.14).clamp(0., 1.);
+        let weight = ((reach - 0.115) / 0.2).clamp(0., 1.);
         let cross = weight * weight * (3. - 2. * weight);
 
         // An extra centimetre at the hip goes mostly into the forearm's
@@ -126,7 +142,7 @@ impl SwingCycle {
             -pitch.cos(),
             pitch.sin(),
         );
-        let carry = 0.244 + width * 1.90 - 0.017 * w + 0.055 * run + room;
+        let carry = 0.244 + width * 1.90 - 0.009 * w + 0.055 * run + room;
         let lower = Vec3::new(
             side * (carry - cross * (0.202 + 0.163 * run)),
             -fore.cos(),
@@ -135,12 +151,12 @@ impl SwingCycle {
         Swing {
             upper: upper.normalize(),
             lower: lower.normalize(),
-            lift: w * (0.046 * wave + 0.027 * trail),
+            lift: w * (0.038 * wave + 0.032 * trail),
             roll: side
-                * (0.13 + 0.067 * walk + 0.14 * follow * w + 0.13 * run + 0.048 * walk * trail),
+                * (0.13 + 0.143 * walk + 0.065 * follow * w + 0.13 * run + 0.023 * walk * trail),
             // The wrist falls slightly toward the little finger. The fingers
             // continue travelling after the elbow reverses at each extreme.
-            deviation: walk * (-0.092 - 0.018 * wave + 0.115 * trail)
+            deviation: walk * (-0.117 - 0.072 * wave + 0.146 * trail)
                 + run * (-0.058 * wave + 0.063 * trail),
             // Let the palm open slightly as it swings behind, then gather
             // as the fingers travel forward. A small wrist extension keeps
@@ -150,7 +166,7 @@ impl SwingCycle {
                 + 0.045 * wave * w
                 + (0.06 + 0.03 * run) * cross
                 + 0.042 * walk * trail,
-            curl: 0.465 + 0.039 * follow * w + 0.033 * trail * walk + 0.076 * run,
+            curl: 0.465 + 0.047 * follow * w + (0.041 + 0.022 * trail) * walk + 0.076 * run,
             gather: 1.94 + 0.04 * follow * w - 0.08 * run,
         }
     }
@@ -161,23 +177,43 @@ pub(crate) struct Pelvis {
     pub roll: f32,
     pub sway: f32,
     pub vault: f32,
+    advance: f32,
     run: f32,
     blend: f32,
 }
 
 impl Pelvis {
-    pub fn at(phase: f32, run: f32, blend: f32, side: f32, bank: f32) -> Self {
+    pub fn at(stride: Stride, side: f32, bank: f32) -> Self {
+        let Stride {
+            phase,
+            run,
+            blend,
+            grade,
+            length,
+            stairs,
+        } = stride;
         let tau = std::f32::consts::TAU;
         let (sin, cos) = (phase * tau).sin_cos();
         let lean = side.clamp(-1., 1.) * (1. - blend);
+        // Carry the pelvis forward just before the lead heel lands, then
+        // let the supporting knee extend. Reserve flexion for climbing and
+        // braking. Fade with the same filtered slope that shortens steps.
+        let level = ((grade.stride_factor() - 0.92) / 0.08).clamp(0., 1.);
+        let drive = if stairs {
+            0.
+        } else {
+            (1. - run).powi(2) * level * level * (3. - 2. * level) * (length / STRIDE).min(1.)
+        };
         // An unloaded leg stays below 12 degrees of additional knee
         // bend at full weight shift on both joint layouts.
         Self {
             yaw: -cos * (0.096 - 0.010 * run) * blend,
             roll: lean * 0.038 + bank,
             sway: sin * (0.020 + 0.006 * run) * blend + 0.018 * lean,
-            // Peak over the supporting leg. Give the running stride time to absorb impact.
-            vault: -(2. * (phase - 0.08 * run) * tau).cos() * (0.025 + 0.003 * run) * blend,
+            advance: 0.016 * drive * blend * (2. * (phase + 0.05) * tau).cos(),
+            vault: (0.010 * drive
+                - (2. * (phase + 0.010 * drive - 0.08 * run) * tau).cos() * (0.025 + 0.003 * run))
+                * blend,
             run,
             blend,
         }
@@ -198,6 +234,20 @@ pub(crate) fn knee(root: Vec3, pelvis: Quat, pitch: f32, splay: f32, side: f32) 
 
 pub(crate) fn half_width(blend: f32, run: f32) -> f32 {
     0.103 - blend * (0.021 + 0.014 * run)
+}
+
+/// A short step or turn with equal acceleration and braking intervals.
+/// Each ramp takes a fraction of the motion, leaving a steady middle.
+pub(crate) fn glide(progress: f32, ramp: f32) -> f32 {
+    let u = progress.clamp(0., 1.);
+    let t = u.min(1. - u);
+    let area = if t < ramp {
+        t * t / (2. * ramp)
+    } else {
+        t - 0.5 * ramp
+    };
+    let distance = area / (1. - ramp);
+    if u < 0.5 { distance } else { 1. - distance }
 }
 
 /// Signed thigh and shin headings for a foot target in the sagittal
@@ -335,24 +385,46 @@ impl Rocker {
 }
 
 impl Pelvis {
+    /// Keep the incoming weight shift on the landing. The first tread
+    /// takes over height and forward drive together.
+    pub fn on_tread(&mut self, support: f32, weight: f32) {
+        self.vault += (support * self.blend - self.vault) * weight;
+        self.advance *= 1. - weight;
+    }
+
     /// Reach both sole targets with one pelvis. Remove the bind's lateral
     /// offset before the two-link solve, then tilt the leg plane to recover
     /// the requested stance width. A planted boot does not inherit hip sway.
-    pub fn plant(&self, targets: [Vec3; 2], rocker: Rocker) -> (f32, [[f32; 5]; 2]) {
+    pub fn plant(&self, targets: [Vec3; 2], rocker: Rocker) -> (Vec3, [[f32; 5]; 2]) {
         let pelvis = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_z(self.roll);
         let ceiling = self.vault - (0.034 + 0.034 * self.run + rocker.downhill_drop()) * self.blend;
         let bend = 0.002 + (0.001 + 0.002 * self.run) * self.blend;
         let steps = [0, 1].map(|i| rocker.ankle_target(i, targets[i]));
-        support(
-            Vec3::new(self.sway, ceiling, 0.),
+        let offset = Vec3::new(self.sway, ceiling, self.advance);
+        let (dy, legs) = support(
+            offset,
             pelvis,
             steps,
             UPPER + LOWER - bend,
-            0.016 * self.blend,
+            // Broaden the transition between leg limits as a boot
+            // gathers under the body. The running and standing limits
+            // are unchanged at either end of the weight transfer.
+            self.blend * (0.016 + 0.128 * (1. - self.blend)),
             rocker.roll.map(|angle| (-angle).max(0.) * 1.04),
             rocker.yaw,
-        )
+        );
+        (offset.with_y(dy), legs)
     }
+}
+
+const STANCE_SPAN: f32 = UPPER + LOWER - 0.002;
+const STANCE_BLEND: f32 = 0.010;
+
+/// How far a flat boot can advance from bind with a level pelvis at
+/// a known height. Leave room for the same soft knee limit as stance.
+pub(crate) fn seated_reach(hip_offset: f32) -> f32 {
+    let down = CC0_HIP_Y + hip_offset - ANKLE_Y + STANCE_BLEND;
+    (STANCE_SPAN * STANCE_SPAN - down * down).max(0.).sqrt() - FORWARD
 }
 
 /// Support an actor shifting weight over a fitting. Boots are translations
@@ -369,8 +441,8 @@ pub(crate) fn stance(
         shift,
         pelvis,
         ankles,
-        UPPER + LOWER - 0.002,
-        0.010,
+        STANCE_SPAN,
+        STANCE_BLEND,
         [0.; 2],
         yaw,
     )

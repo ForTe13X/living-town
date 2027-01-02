@@ -172,7 +172,8 @@ pub(super) fn survey(
         })?;
     }
     let route = network
-        .shortest(start, finish, |point| pavement.read(point).is_ok())
+        .search(&mut |point| pavement.read(point))
+        .shortest(start, finish)
         .ok_or(disconnected)?;
     signed_route(&route, |point| pavement.read(point))
 }
@@ -301,26 +302,27 @@ fn retry_paved_alignment(
         return None;
     }
     network.add(clearance_cost.keys().copied())?;
+    let mut search = network.search(surface);
     for metres in HANDOFF_METRES {
         let ends = [start.lead(metres), finish.lead(-metres)];
         let [from, to] = ends.map(tile_at);
         if from == to
-            || !straight_contact(start.point, from, surface)
-            || !straight_contact(to, finish.point, surface)
+            || !straight_contact(start.point, from, search.surface)
+            || !straight_contact(to, finish.point, search.surface)
         {
             continue;
         }
-        let Some(route) = network.weighted(
-            from,
-            to,
-            |point| surface(point).is_ok(),
-            |point| clearance_cost.get(&point).copied().unwrap_or_default(),
-        ) else {
+        let Some(route) = search.weighted(from, to, |point| {
+            clearance_cost.get(&point).copied().unwrap_or_default()
+        }) else {
             continue;
         };
-        if let Ok(fit) =
-            directed_route(&route, [start.position(), finish.position()], ends, surface)
-            && fit.metres <= MAX_ROUTE_METRES
+        if let Ok(fit) = directed_route(
+            &route,
+            [start.position(), finish.position()],
+            ends,
+            search.surface,
+        ) && fit.metres <= MAX_ROUTE_METRES
         {
             return Some(fit);
         }
@@ -431,13 +433,14 @@ fn survey_network(
     let mut failed_at = None;
     // Only the middle section of a seam is independent of the terminal
     // leads. Keep both successes and failures until the network can grow.
+    let mut search = network.search(surface);
     let mut sections = FxHashMap::default();
     for run in HANDOFF_METRES {
         let leads = [start.lead(run), finish.lead(-run)];
         let [from, to] = leads.map(tile_at);
         if from == to
-            || !straight_contact(start.point, from, surface)
-            || !straight_contact(to, finish.point, surface)
+            || !straight_contact(start.point, from, search.surface)
+            || !straight_contact(to, finish.point, search.surface)
         {
             continue;
         }
@@ -451,9 +454,7 @@ fn survey_network(
                 RouteChoice::Ease => RouteChoice::Avoid(failed_at),
                 other => other,
             };
-            let Some(route) = network.candidate(from, to, choice, &mut sections, |point| {
-                surface(point).is_ok()
-            }) else {
+            let Some(route) = search.candidate(from, to, choice, &mut sections) else {
                 continue;
             };
             if route.len().saturating_sub(1) + 2 * run as usize > MAX_ROUTE_METRES as usize {
@@ -463,7 +464,7 @@ fn survey_network(
                 &route,
                 [start.position(), finish.position()],
                 leads,
-                surface,
+                search.surface,
             ) {
                 Ok(fit) => return Some(Ok(fit)),
                 Err(failure) => {
@@ -637,26 +638,85 @@ impl Network {
         (self.points.count <= MAX_GRAPH_POINTS).then_some(())
     }
 
-    fn shortest(
-        &self,
-        start: Point,
-        finish: Point,
-        open: impl FnMut(Point) -> bool,
-    ) -> Option<Vec<Point>> {
-        self.weighted(start, finish, open, |_| 0)
+    fn search<'a, F>(&'a self, surface: &'a mut F) -> RoadSearch<'a, F> {
+        RoadSearch {
+            points: &self.points,
+            surface,
+            ids: FxHashMap::default(),
+            nodes: Vec::new(),
+            pass: 0,
+        }
+    }
+}
+
+// Terminal leads, seams and clearance penalties change between searches.
+// Their road cells and passability do not. Index only the reachable part
+// of the raster, for the lifetime of one unmodified survey network.
+struct RoadSearch<'a, F> {
+    surface: &'a mut F,
+    points: &'a RoadCells,
+    ids: FxHashMap<Point, u32>,
+    nodes: Vec<Junction>,
+    pass: u32,
+}
+
+struct Junction {
+    point: Point,
+    neighbours: Option<[u32; 4]>,
+    pass: u32,
+    cost: u32,
+    previous: u32,
+}
+
+const NO_ROAD: u32 = u32::MAX;
+
+impl<F: FnMut(Point) -> Result<u16, RoadFailure>> RoadSearch<'_, F> {
+    fn index(&mut self, point: Point) -> u32 {
+        *self.ids.entry(point).or_insert_with(|| {
+            // MAX_GRAPH_POINTS plus one start for each terminal lead.
+            let id = self.nodes.len() as u32;
+            self.nodes.push(Junction {
+                point,
+                neighbours: None,
+                pass: 0,
+                cost: 0,
+                previous: id,
+            });
+            id
+        })
+    }
+
+    fn neighbours(&mut self, id: u32) -> [u32; 4] {
+        if let Some(links) = self.nodes[id as usize].neighbours {
+            return links;
+        }
+        let point = self.nodes[id as usize].point;
+        let links = STEPS.map(|(x, y)| {
+            let next = Point::new(point.x + x, point.y + y);
+            if self.points.contains(next) && (self.surface)(next).is_ok() {
+                self.index(next)
+            } else {
+                NO_ROAD
+            }
+        });
+        self.nodes[id as usize].neighbours = Some(links);
+        links
+    }
+
+    fn shortest(&mut self, start: Point, finish: Point) -> Option<Vec<Point>> {
+        self.weighted(start, finish, |_| 0)
     }
 
     fn candidate(
-        &self,
+        &mut self,
         start: Point,
         finish: Point,
         choice: RouteChoice,
         sections: &mut FxHashMap<[Point; 2], Option<Vec<Point>>>,
-        mut open: impl FnMut(Point) -> bool,
     ) -> Option<Vec<Point>> {
         match choice {
-            RouteChoice::Direct => self.shortest(start, finish, open),
-            RouteChoice::Avoid(Some(corner)) => self.weighted(start, finish, open, |point| {
+            RouteChoice::Direct => self.shortest(start, finish),
+            RouteChoice::Avoid(Some(corner)) => self.weighted(start, finish, |point| {
                 13_u32.saturating_sub(manhattan(point, corner)) * 3
             }),
             RouteChoice::Seam(Some([outside, inside])) => {
@@ -665,12 +725,12 @@ impl Network {
                 } else {
                     [outside, inside]
                 };
-                let mut result = self.shortest(start, first, &mut open)?;
+                let mut result = self.shortest(start, first)?;
                 let middle = sections
                     .entry([first, second])
-                    .or_insert_with(|| self.shortest(first, second, &mut open))
+                    .or_insert_with(|| self.shortest(first, second))
                     .as_ref()?;
-                let tail = self.shortest(second, finish, &mut open)?;
+                let tail = self.shortest(second, finish)?;
                 result.extend(
                     middle
                         .iter()
@@ -687,51 +747,58 @@ impl Network {
     }
 
     fn weighted(
-        &self,
+        &mut self,
         start: Point,
         finish: Point,
-        mut open: impl FnMut(Point) -> bool,
         penalty: impl Fn(Point) -> u32,
     ) -> Option<Vec<Point>> {
-        if !open(start) || !open(finish) {
+        if (self.surface)(start).is_err() || (self.surface)(finish).is_err() {
             return None;
         }
-        let mut previous = FxHashMap::default();
-        previous.insert(start, (0, start));
-        let mut pending = BinaryHeap::from([Reverse((manhattan(start, finish), 0, start, 0))]);
-        while let Some(Reverse((_, cost, point, metres))) = pending.pop() {
+        // Each pass visits a subset of the same graph. Preserve point order
+        // in the frontier, including equal-cost ties, independent of indexing.
+        self.pass += 1;
+        let start_id = self.index(start);
+        let first = &mut self.nodes[start_id as usize];
+        first.pass = self.pass;
+        first.cost = 0;
+        let mut pending =
+            BinaryHeap::from([Reverse((manhattan(start, finish), 0, start, 0, start_id))]);
+        while let Some(Reverse((_, cost, point, metres, id))) = pending.pop() {
             if point == finish {
                 let mut route = vec![point];
-                let mut here = point;
-                while here != start {
-                    here = previous[&here].1;
-                    route.push(here);
+                let mut here = id;
+                while here != start_id {
+                    here = self.nodes[here as usize].previous;
+                    route.push(self.nodes[here as usize].point);
                 }
                 route.reverse();
                 return Some(route);
             }
-            if previous[&point].0 != cost {
+            if self.nodes[id as usize].cost != cost {
                 continue;
             }
-            for (x, y) in STEPS {
-                let next = Point::new(point.x + x, point.y + y);
-                let remaining = manhattan(next, finish);
-                let next_cost = cost + 1 + penalty(next);
+            for link in self.neighbours(id) {
+                if link == NO_ROAD {
+                    continue;
+                }
+                let next = &mut self.nodes[link as usize];
+                let remaining = manhattan(next.point, finish);
+                let next_cost = cost + 1 + penalty(next.point);
                 if metres + 1 + remaining > MAX_ROUTE_METRES
-                    || !self.points.contains(next)
-                    || previous
-                        .get(&next)
-                        .is_some_and(|&(earlier, _)| earlier <= next_cost)
-                    || !open(next)
+                    || (next.pass == self.pass && next.cost <= next_cost)
                 {
                     continue;
                 }
-                previous.insert(next, (next_cost, point));
+                next.pass = self.pass;
+                next.cost = next_cost;
+                next.previous = id;
                 pending.push(Reverse((
                     next_cost + remaining,
                     next_cost,
-                    next,
+                    next.point,
                     metres + 1,
+                    link,
                 )));
             }
         }
@@ -1285,6 +1352,51 @@ mod tests {
     }
 
     #[test]
+    fn leads_and_corner_costs_share_road_cells_without_changing_ties() {
+        let from = Point::new(-3, 0);
+        let to = Point::new(3, 0);
+        let mut network = Network {
+            bounds: bounds(from, to, 1),
+            points: RoadCells::default(),
+        };
+        // Two equal detours past a closed centre. Discover the positive
+        // side first, so using discovery order to break ties would fail.
+        for y in [1, -1, 0] {
+            network.add((-3..=3).map(|x| Point::new(x, y))).unwrap();
+        }
+        let mut pavement = |p| {
+            if p == Point::new(0, 0) {
+                Err(RoadFailure::Obstruction)
+            } else {
+                Ok(12)
+            }
+        };
+        let lower = Point::new(0, -1);
+        let upper = Point::new(0, 1);
+        let mut search = network.search(&mut pavement);
+        assert!(search.shortest(upper, to).is_some());
+        assert!(search.shortest(from, Point::new(0, 0)).is_none());
+        let direct = search.shortest(from, to).unwrap();
+        assert_eq!(direct.len(), 9);
+        assert!(direct.contains(&lower));
+        let eased = search
+            .weighted(from, to, |p| u32::from(p == lower))
+            .unwrap();
+        assert!(eased.contains(&upper));
+        assert_eq!(search.shortest(from, to).unwrap(), direct);
+        assert!(search.shortest(to, from).unwrap().contains(&lower));
+        // A different carriageway survey sees the newly opened centre.
+        assert_eq!(
+            network
+                .search(&mut |_| Ok(12))
+                .shortest(from, to)
+                .unwrap()
+                .len(),
+            7
+        );
+    }
+
+    #[test]
     fn signed_handoff_preserves_fractional_centres_and_tangents() {
         let start = RoadEndpoint {
             point: Point::new(0, 0),
@@ -1359,7 +1471,8 @@ mod tests {
             }
         };
         let direct = network
-            .shortest(Point::new(4, 0), Point::new(76, 0), |_| true)
+            .search(&mut |_| Ok(70))
+            .shortest(Point::new(4, 0), Point::new(76, 0))
             .unwrap();
         let failed = directed_route(
             &direct,

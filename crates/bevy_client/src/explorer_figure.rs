@@ -4617,7 +4617,7 @@ pub(super) fn animate(
             (
                 gait.visual_heading,
                 Vec3::ZERO,
-                Vec3::new(cc0_walk.pelvis_sway_x, cc0_walk.pelvis_dy, 0.0),
+                cc0_walk.hips,
                 cc0_walk.pelvis_rotation(),
                 body_pitch_e + gait.walk.trunk_pitch(),
                 shoulders.yaw - cc0_walk.pelvis_yaw,
@@ -4728,9 +4728,14 @@ pub(super) fn animate(
         if let Ok(state) = cast_gait.single() {
             gait.walk.hip_half_width = state.hip_half_width;
         }
-        let relaxed = [0, 1].map(|i| {
-            (free_gait && live_props[i].is_none())
-                .then(|| gait.walk.free_arm(i == 1, gait.speed_mps))
+        let relaxed = [false, true].map(|right| {
+            (free_gait && live_props[usize::from(right)].is_none()).then(|| {
+                gait.walk.free_arm(right, gait.speed_mps).counter_lean(
+                    right,
+                    gait.pitch_lean,
+                    gait.roll_bank,
+                )
+            })
         });
         let breath_clav = (0.016 + idle_breath * 0.026).max(0.0);
         for i in 0..2 {

@@ -26,6 +26,8 @@ pub enum InteractionVerb {
     ConsumeDrink,
     Cook,
     Wash,
+    /// Successful use of a supplied, installed toilet. Source stays at the bowl.
+    Flush,
     Treat,
     EquipUse,
     OfferHandoff,

@@ -934,7 +934,7 @@ impl Sandbox {
             let duration = if job.is_some() {
                 spec.duration_ticks
             } else {
-                spec.duration_ticks.clamp(3, 12)
+                spec.fixture_ticks().clamp(3, 12)
             };
             let until = now.saturating_add(u64::from(duration)).saturating_add(1);
             let claimed = self

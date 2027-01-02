@@ -92,7 +92,7 @@ pub(super) fn fit(
 ) -> Option<FarmWorkCourt> {
     let site = parcel.site();
     let frame = parcel.frame;
-    let grade = atlas.sample(site.yard)?.elevation_m;
+    let grade = atlas.elevation_at(site.yard)?;
     let kind = if sample(atlas.seed(), PROGRAM, site.access.x, site.access.y).is_multiple_of(2) {
         FarmWorkCourtKind::Packing
     } else {

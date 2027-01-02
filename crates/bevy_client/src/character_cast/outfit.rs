@@ -142,6 +142,15 @@ impl Pattern {
         matches!(self.layer, Layer::Coat { .. })
     }
 
+    pub fn attachment(self) -> super::WardrobeAttachedGarment {
+        use super::WardrobeAttachedGarment as Piece;
+        match self.layer {
+            Layer::Hair { .. } => Piece::Hair(self.index),
+            Layer::Shoe => Piece::Footwear,
+            Layer::Shirt | Layer::Coat { .. } | Layer::Bottom { .. } => Piece::Street,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self.layer {
             Layer::Shirt => "WardrobeInnerTop",
@@ -669,17 +678,29 @@ mod tests {
                 let width = pattern.hip_half_width(&piece);
                 assert!((0.18..0.29).contains(&width));
                 let mut closest = f32::INFINITY;
-                for (blend, sprint, turn) in [
-                    (0., 0., 0.),
-                    (0.5, 0.5, 0.),
-                    (1., 0., 0.),
-                    (1., 1., 0.),
-                    (1., 0., 1.),
-                    (1., 0., -1.),
+                for (blend, sprint, turn, pitch, bank) in [
+                    (0., 0., 0., 0., 0.),
+                    (0.5, 0.5, 0., 0., 0.),
+                    (1., 0., 0., 0., 0.),
+                    (1., 1., 0., 0., 0.),
+                    (1., 0., 1., 0., 0.),
+                    (1., 0., -1., 0., 0.),
+                    // Check the bank at speed, a turning start, and the
+                    // residual lean when braking out of the turn.
+                    (1., 0., 0.75, 0., -0.15),
+                    (0.3, 0., -0.6, 0.13, 0.05),
+                    (0.7, 0., 0., -0.12, 0.10),
                 ] {
                     for i in 0..if blend > 0. { 32 } else { 1 } {
-                        let pose =
-                            PlayerCc0Pose::turn_sample(i as f32 / 32., blend, sprint, width, turn);
+                        let pose = PlayerCc0Pose::turn_sample(
+                            i as f32 / 32.,
+                            blend,
+                            sprint,
+                            width,
+                            turn,
+                            pitch,
+                            bank,
+                        );
                         let skin =
                             rig.evaluate(|role| evaluate_player_cc0_bone_char_rot(role, &pose, 0.));
                         let mut hands = deform(&body, &skin)
@@ -698,7 +719,7 @@ mod tests {
                         );
                         assert!(
                             gap > 0.001,
-                            "near={near} layer={index} width={width} blend={blend} sprint={sprint} turn={turn} phase={i}/32 gap={gap}"
+                            "near={near} layer={index} width={width} blend={blend} sprint={sprint} turn={turn} pitch={pitch} bank={bank} phase={i}/32 gap={gap}"
                         );
                         closest = closest.min(gap);
                     }
@@ -719,7 +740,11 @@ mod tests {
             for index in 36..84 {
                 spec.hair_mesh_idx = index;
                 let raw = source.mesh(index);
-                let (prepared, job) = layer(&spec, near, false, index).prepare(&raw, None);
+                let pattern = layer(&spec, near, false, index);
+                assert!(
+                    matches!(pattern.attachment(), super::super::WardrobeAttachedGarment::Hair(i) if i == index)
+                );
+                let (prepared, job) = pattern.prepare(&raw, None);
                 assert!(job.is_none());
                 let Some(Stream::Float32x2(uv)) = prepared.attribute(Mesh::ATTRIBUTE_UV_0) else {
                     panic!("missing hair atlas");

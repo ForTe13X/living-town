@@ -1328,7 +1328,19 @@ pub struct ModularWardrobeAttached;
 /// or player wardrobe changes cleanly despawn only old wardrobe meshes while preserving their
 /// live skeleton hierarchy.
 #[derive(Component, Clone, Copy, Debug, Default)]
-pub struct WardrobeAttachedGarment;
+pub enum WardrobeAttachedGarment {
+    #[default]
+    Street,
+    Footwear,
+    Hair(usize),
+    BathWrap,
+}
+
+impl WardrobeAttachedGarment {
+    pub(crate) fn removed_to_wash(self) -> bool {
+        matches!(self, Self::Street | Self::Footwear)
+    }
+}
 
 /// Preserves the pristine un-culled glTF body mesh handle on a `CC0Human*Body` entity so pool
 /// recycling across trousers/shorts/skirts always regenerates occlusion from the full mesh.
@@ -6765,8 +6777,9 @@ fn assemble_resident_wardrobe_meshes(
         for (pattern, color) in outfit::layers(&spec, actor.is_lod0, seated) {
             let slot_name = pattern.label();
             let mesh_idx = pattern.index;
-            let is_hair = slot_name == "WardrobeHair";
-            let is_shoe = slot_name == "WardrobeFootwear";
+            let attachment = pattern.attachment();
+            let is_hair = matches!(attachment, WardrobeAttachedGarment::Hair(_));
+            let is_shoe = matches!(attachment, WardrobeAttachedGarment::Footwear);
             let shoe_finish = is_shoe.then(|| ShoeFinish::for_slot(mesh_idx));
             let weave = fabric_weave_for_garment_slot(mesh_idx);
             let coil_tex = assets.coils.as_ref().and_then(|c| c.get(mesh_idx));
@@ -6842,7 +6855,7 @@ fn assemble_resident_wardrobe_meshes(
                         bevy::camera::visibility::DynamicSkinnedMeshBounds,
                         CastMaterialPolished,
                         ModularWardrobeAttached,
-                        WardrobeAttachedGarment,
+                        WardrobeAttachedGarment::Street,
                         Transform::IDENTITY,
                         Visibility::Inherited,
                         ChildOf(parent_of_body),
@@ -6877,7 +6890,7 @@ fn assemble_resident_wardrobe_meshes(
                     job,
                     CastMaterialPolished,
                     ModularWardrobeAttached,
-                    WardrobeAttachedGarment,
+                    attachment,
                     Transform::IDENTITY,
                     Visibility::Inherited,
                     ChildOf(parent_of_body),
@@ -6911,7 +6924,7 @@ fn assemble_resident_wardrobe_meshes(
                     bevy::camera::visibility::DynamicSkinnedMeshBounds,
                     CastMaterialPolished,
                     ModularWardrobeAttached,
-                    WardrobeAttachedGarment,
+                    attachment,
                     Transform::IDENTITY,
                     Visibility::Inherited,
                     ChildOf(parent_of_body),
@@ -7839,7 +7852,11 @@ pub(crate) fn evaluate_cc0_biomech_pose_with_state(
     } else {
         loco_pose.pelvis_roll
     };
-    let support = Vec3::new(loco_pose.pelvis_sway_x, loco_pose.support_dy, 0.);
+    let support = Vec3::new(
+        loco_pose.pelvis_sway_x,
+        loco_pose.support_dy,
+        loco_pose.support_dz,
+    );
     let (
         hips_offset,
         hips_yaw,
@@ -12288,7 +12305,7 @@ mod tests {
             .world_mut()
             .spawn((
                 Name::new("WardrobeBottom"),
-                WardrobeAttachedGarment,
+                WardrobeAttachedGarment::Street,
                 ChildOf(driver_ent),
             ))
             .id();

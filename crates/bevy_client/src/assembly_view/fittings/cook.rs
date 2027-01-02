@@ -27,16 +27,30 @@ pub(crate) enum MealContact {
     Closing,
     Heat { deep: bool },
     Scoop,
+    Chair { seated: bool, leaving: bool },
 }
 
 impl MealContact {
     pub(crate) fn at(user: FixtureUse) -> Option<Self> {
+        if user.service == sandbox_world::ai::affordances::AffordanceKind::DiningChair {
+            use super::dining::SeatTransfer;
+            let phase = SeatTransfer::phase(user);
+            let travel = SeatTransfer::extension(phase);
+            if travel > 0. && travel < 1. {
+                return Some(Self::Chair {
+                    seated: phase >= SeatTransfer::SLIDE,
+                    leaving: user.timing.elapsed > user.timing.remaining,
+                });
+            }
+        }
         match user.activity {
             AtomicKind::Kitchen(MealTask::Collect(_)) => Retrieval::contact(user.timing.fraction()),
             AtomicKind::Kitchen(MealTask::Cook(item)) => Some(Self::Heat {
                 deep: saucepan(item),
             }),
-            AtomicKind::Kitchen(MealTask::Eat(_)) if super::eating::loaded(user) => {
+            activity
+                if super::eating::serving(activity).is_some() && super::eating::loaded(user) =>
+            {
                 Some(Self::Scoop)
             }
             _ => None,

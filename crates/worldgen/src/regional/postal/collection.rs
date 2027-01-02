@@ -159,7 +159,7 @@ mod tests {
         for seed in [42, 731, 13781] {
             let previous =
                 RegionalWorld::with_version(seed, LIBRARY_PRINT_REGION_GENERATOR_VERSION).unwrap();
-            let world = RegionalWorld::new(seed).unwrap();
+            let world = crate::surveys::current(seed);
             assert_eq!(
                 world.postal_branches().count(),
                 previous.postal_branches().count()

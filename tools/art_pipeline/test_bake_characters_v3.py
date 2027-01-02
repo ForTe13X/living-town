@@ -40,7 +40,7 @@ from check_fixture_catalog import (
 from character_stage import character_stage
 from check_normal_polarity import check_mipmaps, check_normal_polarity
 from garment_skin import arm_membership, shoulder_error, stitch_panels
-from hair_base import FRINGE_ROOT, SCALP_CENTER, _outer_radius, hair_base
+from hair_base import FRINGE_ROOT, NAPE_ROOT, SCALP_CENTER, _outer_radius, hair_base
 from sleeves import forearms
 from ktx2_io import batch_encode_raw_mips, decode_ktx2_mip0_map
 
@@ -319,6 +319,18 @@ class CharactersV3BakerAndGatesTest(unittest.TestCase):
                 a = part["attributes"]
                 v = read_accessor(ward, payload, a["TEXCOORD_0"])[:, 1]
                 idx = read_accessor(ward, payload, part["indices"]).reshape(-1, 3)
+                # Backlighting must not open a window through loose hair
+                # below the scalp. A braid or ponytail leaves the neck bare.
+                loose = any(s in name for s in ("bob", "shoulder", "_lob", "shag", "_long_"))
+                self.assertEqual(bool(np.any(v == NAPE_ROOT)), loose, name)
+                if loose:
+                    through = np.array([[x, y, 0.026] for x in np.linspace(-0.036, 0.036, 13)
+                                        for y in np.linspace(1.514, 1.563, 7)])
+                    lock = idx[(v[idx] > 0.11).all(axis=1)]
+                    hair = read_accessor(ward, payload, a["POSITION"])[lock].astype(float)
+                    depth = _outer_radius(hair, through, np.tile([0., 0., -1.], (len(through), 1)),
+                                          closed=False)
+                    self.assertGreater(depth.min(), 0.046, name)
                 fringe = idx[(v[idx] == FRINGE_ROOT).any(axis=1)]
                 if any(s in name for s in ("buzz_crop", "afro", "coils")):
                     self.assertEqual(len(fringe), 0, name)

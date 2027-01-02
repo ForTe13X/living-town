@@ -15,7 +15,7 @@ fn distance(a: Point, b: Point) -> u32 {
 fn corrugated_converters_preserve_industrial_approaches_and_fitted_factory_stock() {
     let mut tiers = Vec::new();
     for seed in [42, 81] {
-        let world = RegionalWorld::new(seed).unwrap();
+        let world = crate::surveys::current(seed);
         let links: Vec<_> = world.corrugated_links().collect();
         assert!(
             !links.is_empty(),

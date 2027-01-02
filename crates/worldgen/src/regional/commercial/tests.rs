@@ -5,6 +5,42 @@ use super::*;
 use crate::{Feature, RoomKind, storeys::FloorCellKind};
 use std::collections::{BTreeSet, VecDeque};
 
+#[test]
+fn court_search_resolves_equal_distances_before_opening_farther_blocks() {
+    use std::cell::Cell;
+    let visits = Cell::new(0);
+    let home = Point::new(-20, -20);
+    let east = Point::new(0, -20);
+    let west = Point::new(-40, -20);
+    let far = Point::new(57, -20);
+    let blocks = [(-5, east, 34), (-54, west, 34), (52, far, 65)].map(|(x, door, reach)| {
+        let min = Point::new(x, -24);
+        let rect = Rect {
+            min,
+            max: Point::new(x + 10, -16),
+        };
+        let block = Block { key: min, rect };
+        let count = &visits;
+        (
+            block,
+            LazyCell::new(move || {
+                count.set(count.get() + 1);
+                vec![(door, reach, min)]
+            }),
+        )
+    });
+    // East's block is nearer. West's door is on the padded boundary,
+    // ties east exactly and wins by address. If its route is blocked
+    // we still need the runner-up, then the far shop's own reach test.
+    let mut search = by_distance(home, &blocks);
+    assert_eq!(search.next(), Some((west, blocks[1].0.rect.min)));
+    assert_eq!(visits.get(), 2);
+    assert_eq!(search.next(), Some((east, blocks[0].0.rect.min)));
+    assert_eq!(visits.get(), 2);
+    assert_eq!(search.next(), None);
+    assert_eq!(visits.get(), 3);
+}
+
 fn axis(a: Point, b: Point) -> impl Iterator<Item = Point> {
     assert!(a.x == b.x || a.y == b.y);
     (0..=a.x.abs_diff(b.x) + a.y.abs_diff(b.y)).map(move |i| {

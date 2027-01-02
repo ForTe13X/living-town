@@ -6,7 +6,7 @@ import bevy_pbr::render::{
     morph::{morph_position, morph_normal, morph_tangent},
     view_transformations::position_world_to_clip,
 };
-import package::shaders::sward::blade_motion;
+import package::shaders::sward::{blade_motion, shoe_load, flatten_blade};
 
 @if(PREPASS_PIPELINE)
 import bevy_pbr::prepass::io::{Vertex, VertexOutput, decompress_vertex};
@@ -16,8 +16,21 @@ import bevy_pbr::render::forward_io::{Vertex, UncompressedVertex, VertexOutput, 
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS)
 import bevy_pbr::prepass::bindings::previous_view_uniforms;
 
-// SwardFrame prefix. Depths in wind[1].xy (current, previous), phases in zw.
-@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> wind: array<vec4<f32>, 2>;
+// SwardFrame prefix, then two bounds and four soles per frame (now, previous).
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> wind: array<vec4<f32>, 22>;
+
+fn press(p: vec3<f32>, rise: f32, m: vec4<f32>, first: u32) -> vec4<f32> {
+    let bounds = wind[first];
+    if (any(p.xz < bounds.xy) || any(p.xz > bounds.zw) || rise == 0.0 || m.w >= 1.) {
+        return m;
+    }
+    let soil = vec3<f32>(p.x, p.y - abs(rise), p.z);
+    return flatten_blade(m, rise,
+        shoe_load(soil, wind[first + 1u], wind[first + 2u]),
+        shoe_load(soil, wind[first + 3u], wind[first + 4u]),
+        shoe_load(soil, wind[first + 5u], wind[first + 6u]),
+        shoe_load(soil, wind[first + 7u], wind[first + 8u]));
+}
 
 fn wind_gust(p: vec2<f32>, phases: vec2<f32>) -> f32 {
     let gust = dot(p, vec2<f32>(0.43, 0.31)) + phases.x;
@@ -105,7 +118,7 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     let rise = local_rise * world_from_local[1].y;
     let cam_dist = canopy_distance(length(view.world_position.xyz - base_world_pos.xyz), view.clip_from_view);
     gust = wind_gust(base_world_pos.xz, wind[0].zw);
-    let motion = blade_motion(cam_dist, sway_h, rise, gust, wind[1].x);
+    let motion = press(base_world_pos.xyz, rise, blade_motion(cam_dist, sway_h, rise, gust, wind[1].x), 4u);
     fg_fade = motion.w;
     let world_pos = base_world_pos + vec4<f32>(motion.xyz, 0.0);
     out.world_position = world_pos;
@@ -133,7 +146,8 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     );
     let prev_rise = local_rise * prev_model[1].y;
     let prev_gust = wind_gust(prev_world.xz, wind[1].zw);
-    let prev_motion = blade_motion(prev_distance, sway_h, prev_rise, prev_gust, wind[1].y);
+    let prev_motion = press(prev_world.xyz, prev_rise,
+        blade_motion(prev_distance, sway_h, prev_rise, prev_gust, wind[1].y), 13u);
     prev_world += vec4<f32>(prev_motion.xyz, 0.0);
     out.previous_world_position = prev_world;
 }

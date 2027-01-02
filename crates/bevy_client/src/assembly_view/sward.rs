@@ -113,6 +113,73 @@ pub(super) fn distance_tint(seed: u64, p: Point, season: sandbox_world::Season) 
     tint
 }
 
+type Soles = [[Vec3; 2]; 2];
+
+/// Two live heel-to-ball segments, their last supports and a shared XZ bound.
+/// Use the actual bone transforms after foot IK. A swinging sole can brush
+/// a tip but must not drag the previous impression along with it.
+#[derive(Clone, Copy)]
+struct Prints([Vec4; 9]);
+
+impl Prints {
+    const EMPTY: Self = Self([Vec4::ZERO; 9]);
+
+    fn follow(feet: Option<Soles>, dt: f32, prior: Option<(Self, Vec3)>) -> Self {
+        let Some(feet) = feet else { return Self::EMPTY };
+        let mut rows = [Vec4::ZERO; 9];
+        let mut lo = Vec2::splat(f32::INFINITY);
+        let mut hi = -lo;
+        for (i, sole) in feet.into_iter().enumerate() {
+            let live = 1 + i * 2;
+            let held = live + 4;
+            rows[live..live + 2].copy_from_slice(&sole.map(|p| p.extend(1.)));
+            // Keep a heel or toe pivot fixed until the last contact leaves.
+            // Measure speed after bringing both skeletons into the same frame.
+            rows.copy_within(live..live + 2, held);
+            if let Some((old, shift)) = prior {
+                let travel = |j: usize| sole[j].distance(old.0[live + j].truncate() + shift);
+                if old.0[live].w > 0. && travel(0).min(travel(1)) > 0.002 + dt * 0.45 {
+                    let power = (old.0[held].w - dt / 0.45).max(0.);
+                    rows[held..held + 2].fill(Vec4::ZERO);
+                    if power > 0. && travel(0).max(travel(1)) < 2. {
+                        for j in 0..2 {
+                            rows[held + j] = (old.0[held + j].truncate() + shift).extend(power);
+                        }
+                    }
+                }
+            }
+        }
+        for p in &rows[1..] {
+            if p.w > 0. {
+                lo = lo.min(p.xz());
+                hi = hi.max(p.xz());
+            }
+        }
+        // The blade shader has zero influence beyond 28 cm.
+        rows[0] = Vec4::new(lo.x - 0.30, lo.y - 0.30, hi.x + 0.30, hi.y + 0.30);
+        Self(rows)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct History {
+    epoch: u64,
+    seed: u64,
+    origin: Point,
+    weather: Vec3,
+    prints: Prints,
+}
+
+const FIELD_ROWS: usize = 4 + 2 * 9;
+#[derive(Clone, Copy)]
+struct Meadow {
+    epoch: u64,
+    seed: u64,
+    origin: Point,
+    weather: super::substrate::SoilWeather,
+    tint: Vec4,
+}
+
 /// Updating a material makes Bevy re-extract every mesh using it. Keep
 /// the weather and wind in one fixed-size buffer, separate from surfaces.
 #[derive(Resource)]
@@ -120,12 +187,13 @@ pub(crate) struct FieldBuffer {
     pub handle: Handle<ShaderBuffer>,
     // Keep the three shared modules resident even between terrain rings.
     _modules: Option<[Handle<Shader>; 3]>,
-    last: Option<(u64, u64, Vec3)>,
+    last: Option<History>,
 }
 
 impl FieldBuffer {
     fn new(buffers: &mut Assets<ShaderBuffer>) -> Self {
-        let mut buffer = ShaderBuffer::new(vec![[0.0_f32; 4]; 4], RenderAssetUsages::default());
+        let mut buffer =
+            ShaderBuffer::new(vec![[0.0_f32; 4]; FIELD_ROWS], RenderAssetUsages::default());
         buffer.label = "meadow frame".into();
         Self {
             handle: buffers.add(buffer),
@@ -137,21 +205,35 @@ impl FieldBuffer {
     fn update(
         &mut self,
         buffers: &mut Assets<ShaderBuffer>,
-        epoch: u64,
-        seed: u64,
-        origin: Point,
-        weather: super::substrate::SoilWeather,
-        tint: Vec4,
+        field: Meadow,
+        feet: Option<Soles>,
+        elapsed: f32,
     ) {
+        let Meadow {
+            epoch,
+            seed,
+            origin,
+            weather,
+            tint,
+        } = field;
         let current = frame(seed, origin, weather.wind_seconds);
         // Only the gust phases need a previous anchor. Use the other two
         // lanes for the snow depth on either side of this frame.
         let now = Vec3::new(weather.snow_depth_m, current.z, current.w);
-        let previous = match self.last {
-            Some((e, s, value)) if (e, s) == (epoch, seed) => value,
-            _ => now,
-        };
-        self.last = Some((epoch, seed, now));
+        let last = self.last.filter(|h| (h.epoch, h.seed) == (epoch, seed));
+        let prints = Prints::follow(
+            feet,
+            elapsed,
+            last.map(|h| (h.prints, super::ground_rel(h.origin, origin))),
+        );
+        let previous = last.map_or(now, |h| h.weather);
+        self.last = Some(History {
+            epoch,
+            seed,
+            origin,
+            weather: now,
+            prints,
+        });
         let motion = Vec4::new(now.x, previous.x, previous.y, previous.z);
         let surface = Vec4::new(
             weather.wetness,
@@ -159,7 +241,11 @@ impl FieldBuffer {
             weather.snow_cover,
             weather.puddles,
         );
-        let bytes = [current, motion, surface, tint].map(|v| v.to_array());
+        let mut bytes = [[0.; 4]; FIELD_ROWS];
+        bytes[..4].copy_from_slice(&[current, motion, surface, tint].map(|v| v.to_array()));
+        bytes[4..13].copy_from_slice(&prints.0.map(|v| v.to_array()));
+        // The previous model uses the old origin in the velocity prepass.
+        bytes[13..].copy_from_slice(&last.map_or(prints, |h| h.prints).0.map(|v| v.to_array()));
         let data = buffers
             .get(&self.handle)
             .and_then(|b| b.cast_slice::<[f32; 4]>());
@@ -199,7 +285,9 @@ pub(super) fn install(app: &mut App) {
     }
     app.insert_resource(state).add_systems(
         PostUpdate,
-        sync_frame.run_if(resource_exists::<crate::Expedition>),
+        sync_frame
+            .after(bevy::transform::TransformSystems::Propagate)
+            .run_if(resource_exists::<crate::Expedition>),
     );
 }
 
@@ -207,15 +295,50 @@ fn sync_frame(
     mut field: ResMut<FieldBuffer>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     expedition: Res<crate::Expedition>,
+    time: Res<Time>,
+    actor: Query<Entity, With<crate::explorer_figure::ExplorerCc0Player>>,
+    explorer: Query<&crate::explorer_figure::PlayerCc0Pose, With<crate::ExplorerView>>,
+    bones: Query<(&crate::explorer_figure::PlayerCc0BoneRest, &GlobalTransform)>,
 ) {
     let world = &expedition.world;
+    use crate::character_cast::Cc0BoneRole::{LFoot, RFoot};
+    let feet = || {
+        if world.player_level() != 0 || world.is_indoors() || expedition.stair_motion.is_some() {
+            return None;
+        }
+        let pose = explorer.single().ok()?;
+        if pose.is_driving || pose.is_seated || pose.is_supine {
+            return None;
+        }
+        let actor = actor.single().ok()?;
+        let mut feet = [None; 2];
+        for (bone, tf) in &bones {
+            if bone.actor_ent != actor {
+                continue;
+            }
+            let foot = match bone.role {
+                LFoot => 0,
+                RFoot => 1,
+                _ => continue,
+            };
+            let sole = bone.sole(tf);
+            if !sole.into_iter().all(Vec3::is_finite) || feet[foot].replace(sole).is_some() {
+                return None;
+            }
+        }
+        Some([feet[0]?, feet[1]?])
+    };
     field.update(
         &mut buffers,
-        expedition.view_restore_epoch,
-        world.seed(),
-        expedition.render_origin,
-        super::substrate::soil_weather(world),
-        super::substrate::seasonal_soil_turf_tint(world.season()),
+        Meadow {
+            epoch: expedition.view_restore_epoch,
+            seed: world.seed(),
+            origin: expedition.render_origin,
+            weather: super::substrate::soil_weather(world),
+            tint: super::substrate::seasonal_soil_turf_tint(world.season()),
+        },
+        feet(),
+        time.delta_secs(),
     );
 }
 
@@ -270,6 +393,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_planted_end_holds_the_blades_through_toe_off_then_releases() {
+        let stride = [Vec3::new(-1.4, 0., 2.), Vec3::new(-1.4, 0., 2.19)];
+        let feet = [stride, stride.map(|p| p + Vec3::X * 0.22)];
+        let now = Prints::follow(Some(feet), 0., None);
+        let shift =
+            super::super::ground_rel(Point::new(299_989, -287_162), Point::new(299_941, -287_138));
+        let mut swing = feet.map(|sole| sole.map(|p| p + shift));
+        swing[0][0] += Vec3::Y * 0.04;
+        let pivot = Prints::follow(Some(swing), 0.025, Some((now, shift)));
+        assert_eq!(pivot.0[5], swing[0][0].extend(1.));
+        assert_eq!(pivot.0[6], swing[0][1].extend(1.));
+        let mut next = pivot;
+        for k in 1..=10 {
+            for p in &mut swing[0] {
+                *p += Vec3::Z * 0.07;
+            }
+            next = Prints::follow(Some(swing), 0.05, Some((next, Vec3::ZERO)));
+            assert_eq!(next.0[7], pivot.0[7]);
+            assert_eq!(next.0[1].truncate(), swing[0][0]);
+            if k < 9 {
+                assert_eq!(next.0[6].truncate(), pivot.0[6].truncate());
+                assert!((next.0[5].w - (1. - k as f32 / 9.)).abs() < 1e-5);
+                assert!(next.0[0].y < pivot.0[5].z && next.0[0].w > swing[0][1].z);
+            }
+        }
+        assert_eq!(next.0[5], Vec4::ZERO);
+        assert_eq!(
+            Prints::follow(None, 0.01, Some((pivot, Vec3::ZERO))).0,
+            Prints::EMPTY.0
+        );
+    }
+
+    #[test]
     fn the_same_buffer_follows_the_ground_and_clears_motion_on_restore() {
         let mut buffers = Assets::<ShaderBuffer>::default();
         let mut field = FieldBuffer::new(&mut buffers);
@@ -287,14 +443,35 @@ mod tests {
         let handle = field.handle.clone();
         let read = |buffers: &Assets<ShaderBuffer>| {
             let buffer = buffers.get(&handle).unwrap();
-            assert_eq!(buffer.buffer_size(), 64);
-            let data: &[[f32; 4]; 4] = buffer.cast_slice().unwrap().try_into().unwrap();
+            assert_eq!(buffer.buffer_size(), 352);
+            let data: &[[f32; 4]; 4] = (&buffer.cast_slice::<[f32; 4]>().unwrap()[..4])
+                .try_into()
+                .unwrap();
             data.map(Vec4::from_array)
         };
         for seed in [42, 99_173, 573_114] {
             let at = |origin| frame(seed, origin, weather.wind_seconds);
             let history = |d, prior, p| Vec4::new(d, prior, at(p).z, at(p).w);
-            field.update(&mut buffers, 1, seed, start, weather, tint);
+            let site = |epoch, origin, weather| Meadow {
+                seed,
+                epoch,
+                origin,
+                weather,
+                tint,
+            };
+            let feet = [[Vec3::X, Vec3::X + Vec3::Z * 0.2]; 2];
+            let rows = |buffers: &Assets<ShaderBuffer>| {
+                buffers
+                    .get(&handle)
+                    .unwrap()
+                    .cast_slice::<[f32; 4]>()
+                    .unwrap()
+                    .to_vec()
+            };
+            field.update(&mut buffers, site(1, start, weather), Some(feet), 0.);
+            let first = rows(&buffers);
+            assert_eq!(first[4..13], first[13..]);
+            assert_eq!(first[5], [1., 0., 0., 1.]);
             assert_eq!(
                 read(&buffers),
                 [at(start), history(0., 0., start), surface, tint]
@@ -306,17 +483,21 @@ mod tests {
             };
             let mut frost = surface;
             frost.z = snow.snow_cover;
-            field.update(&mut buffers, 1, seed, end, snow, tint);
+            field.update(&mut buffers, site(1, end, snow), None, 0.01);
+            let second = rows(&buffers);
+            assert_eq!(first[4..13], second[13..]);
+            assert_eq!(second[4..13], [[0.; 4]; 9]);
             assert_eq!(
                 read(&buffers),
                 [at(end), history(0.35, 0., start), frost, tint]
             );
-            field.update(&mut buffers, 1, seed, start, weather, tint);
+            field.update(&mut buffers, site(1, start, weather), Some(feet), 0.01);
             assert_eq!(
                 read(&buffers),
                 [at(start), history(0., 0.35, end), surface, tint]
             );
-            field.update(&mut buffers, 2, seed, start, snow, tint);
+            field.update(&mut buffers, site(2, start, snow), None, 0.01);
+            assert_eq!(rows(&buffers)[4..], [[0.; 4]; 18]);
             assert_eq!(
                 read(&buffers),
                 [at(start), history(0.35, 0.35, start), frost, tint]

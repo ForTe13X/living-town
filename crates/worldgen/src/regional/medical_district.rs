@@ -40,6 +40,7 @@ const HALF: i32 = 39;
 const FRONT: i32 = -2;
 const BACK: i32 = 101;
 const CURB_REACH: i32 = 80;
+const CAMPUS_MARGIN: i32 = CURB_REACH + 40;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MedicalApproach {
@@ -160,13 +161,21 @@ impl MedicalCampus {
         }
     }
 
+    pub(super) fn near_chunk(&self, coord: ChunkCoord) -> bool {
+        let [a, b] = self.bounds;
+        let margin = CAMPUS_MARGIN;
+        let p = coord.origin();
+        let end = super::end_of_chunk(p);
+        p.x <= b.x + margin && p.y <= b.y + margin && end.x > a.x - margin && end.y > a.y - margin
+    }
+
     fn contains(&self, p: Point) -> bool {
         let [a, b] = self.bounds;
         if a.x <= p.x && p.x <= b.x && a.y <= p.y && p.y <= b.y {
             return true;
         }
         // Tile queries on the rest of the region never search the walk network.
-        let margin = CURB_REACH + 40;
+        let margin = CAMPUS_MARGIN;
         (a.x - margin..=b.x + margin).contains(&p.x)
             && (a.y - margin..=b.y + margin).contains(&p.y)
             && (self.paved.contains(&p) || self.approach_lawn.contains(&p))

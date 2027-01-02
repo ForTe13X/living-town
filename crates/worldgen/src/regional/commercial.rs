@@ -16,7 +16,7 @@ use crate::{
     region::RegionSample,
     sample,
 };
-use std::sync::Arc;
+use std::{cell::LazyCell, cmp::Reverse, collections::BinaryHeap, sync::Arc};
 
 const REACH: i32 = 100;
 const SERVICE: u64 = 0x6a52_8648_754d_6561;
@@ -105,9 +105,10 @@ impl CommercialBlocks {
         self.blocks.fit((town.id, block.key), || {
             let prior = world.side_streets.as_ref()?;
             let originals = prior.original_frontages(world, district, block, town);
-            // A shop survey expands into every neighbouring block. Resolve it
-            // only after one locally eligible home can house a service court.
-            let shops = std::cell::LazyCell::new(|| {
+            // Share frontage surveys across the courts of one block.
+            // Most courts find a connected shop before we need the
+            // outer blocks of the service area.
+            let neighbours = LazyCell::new(|| {
                 let lo = district
                     .block_at(Point::new(
                         block.rect.min.x - REACH,
@@ -120,45 +121,17 @@ impl CommercialBlocks {
                         block.rect.max.y + REACH,
                     ))
                     .key;
-                let mut shops = Vec::new();
+                let mut blocks = Vec::new();
                 for y in lo.y..=hi.y {
                     for x in lo.x..=hi.x {
                         let nearby = district.block(Point::new(x, y));
-                        for &lot in prior
-                            .original_frontages(world, district, nearby, town)
-                            .iter()
-                        {
-                            if lot.frontage_kind() == BuildingKind::Shop
-                                && lot.has_operating_frontage()
-                                || lot.storefront().is_some()
-                            {
-                                let lot = world.riparian_refit(
-                                    district,
-                                    lot,
-                                    super::side_street::commercial_floor(
-                                        prior, world.seed, district, lot,
-                                    ),
-                                );
-                                let high_street = world.frontage_zone_at(lot.door)
-                                    == Some(FrontageZone::HighStreet);
-                                let reach = if lot.dwelling_count() > 0 {
-                                    34
-                                } else if ShopGoods::at_version(world.seed, lot.door, world.version)
-                                    == ShopGoods::Groceries
-                                {
-                                    if high_street { 81 } else { 49 }
-                                } else if high_street {
-                                    REACH
-                                } else {
-                                    65
-                                };
-                                let shop_door = lot.storefront().map_or(lot.door, |s| s.entrance);
-                                shops.push((shop_door, reach, street(nearby, lot, shop_door)));
-                            }
-                        }
+                        blocks.push((
+                            nearby,
+                            LazyCell::new(move || shops_in(world, prior, district, nearby, town)),
+                        ));
                     }
                 }
-                shops
+                blocks
             });
             let mut sites = Vec::new();
             for &home in originals.iter() {
@@ -184,16 +157,8 @@ impl CommercialBlocks {
                 if !world.riparian_frontage_fits(district, lot) {
                     continue;
                 }
-                let mut candidates: Vec<_> = shops
-                    .iter()
-                    .filter_map(|&(door, reach, street)| {
-                        let d = distance_squared(door, home.door);
-                        (d <= i64::from(reach).pow(2)).then_some((d, door, street))
-                    })
-                    .collect();
-                candidates.sort_unstable();
                 let from = street(block, home, home.door);
-                for (_, shop, to) in candidates {
+                for (shop, to) in by_distance(home.door, &neighbours) {
                     let cross = [block.rect.min.x, block.rect.max.x]
                         .into_iter()
                         .min_by_key(|&x| from.x.abs_diff(x) + to.x.abs_diff(x))
@@ -231,6 +196,84 @@ impl CommercialBlocks {
             (!sites.is_empty()).then(|| Arc::new(sites))
         })
     }
+}
+
+/// Door, maximum service distance and its public street connection.
+type Shop = (Point, i32, Point);
+type Neighbour<F> = (Block, LazyCell<Vec<Shop>, F>);
+
+fn shops_in(
+    world: &RegionalWorld,
+    prior: &super::side_street::SideStreets,
+    district: District,
+    nearby: Block,
+    town: Settlement,
+) -> Vec<Shop> {
+    let mut shops = Vec::new();
+
+    for &lot in prior
+        .original_frontages(world, district, nearby, town)
+        .iter()
+    {
+        if lot.frontage_kind() == BuildingKind::Shop && lot.has_operating_frontage()
+            || lot.storefront().is_some()
+        {
+            let lot = world.riparian_refit(
+                district,
+                lot,
+                super::side_street::commercial_floor(prior, world.seed, district, lot),
+            );
+            let high_street = world.frontage_zone_at(lot.door) == Some(FrontageZone::HighStreet);
+            let reach = if lot.dwelling_count() > 0 {
+                34
+            } else if ShopGoods::at_version(world.seed, lot.door, world.version)
+                == ShopGoods::Groceries
+            {
+                if high_street { 81 } else { 49 }
+            } else if high_street {
+                REACH
+            } else {
+                65
+            };
+            let shop_door = lot.storefront().map_or(lot.door, |s| s.entrance);
+            shops.push((shop_door, reach, street(nearby, lot, shop_door)));
+        }
+    }
+    shops
+}
+
+/// Visit candidates in the same (distance, address, street) order as
+/// sorting the full survey. Resolve a new block only when it could beat
+/// or tie the next door, including when a nearer route is obstructed.
+fn by_distance<F: FnOnce() -> Vec<Shop>>(
+    address: Point,
+    blocks: &[Neighbour<F>],
+) -> impl Iterator<Item = (Point, Point)> {
+    let mut remaining: Vec<_> = blocks
+        .iter()
+        .filter_map(|(block, local)| {
+            let (lo, hi) = super::envelope::block_lot_bounds(*block);
+            let nearest = Point::new(address.x.clamp(lo.x, hi.x), address.y.clamp(lo.y, hi.y));
+            let lower = distance_squared(address, nearest);
+            (lower <= i64::from(REACH).pow(2)).then_some((lower, local))
+        })
+        .collect();
+    remaining.sort_unstable_by_key(|(d, _)| Reverse(*d));
+    let mut ready = BinaryHeap::<Reverse<(i64, Point, Point)>>::new();
+    std::iter::from_fn(move || {
+        while let Some(&(lower, local)) = remaining.last()
+            && ready
+                .peek()
+                .is_none_or(|Reverse((distance, ..))| lower <= *distance)
+        {
+            remaining.pop();
+            ready.extend(local.iter().filter_map(|&(door, reach, street)| {
+                let d = distance_squared(address, door);
+                (d <= i64::from(reach).pow(2)).then_some(Reverse((d, door, street)))
+            }));
+        }
+        ready.pop().map(|Reverse((_, door, street))| (door, street))
+    })
 }
 
 fn street(block: Block, lot: BuildingLot, door: Point) -> Point {

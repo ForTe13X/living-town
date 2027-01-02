@@ -7,16 +7,7 @@ use bevy::prelude::*;
 /// The constant angular speed in between leaves time for short foot
 /// transfers, including when turning through a half circle in place.
 pub(super) fn pivot(progress: f32) -> f32 {
-    const RAMP: f32 = 0.12;
-    let u = progress.clamp(0., 1.);
-    let t = u.min(1. - u);
-    let area = if t < RAMP {
-        t * t / (2. * RAMP)
-    } else {
-        t - 0.5 * RAMP
-    };
-    let angle = area / (1. - RAMP);
-    if u < 0.5 { angle } else { 1. - angle }
+    footing::glide(progress, 0.12)
 }
 
 pub(super) fn approach(pose: &mut PlayerCc0Pose, station: StationPose, progress: f32) -> [Vec3; 2] {
@@ -177,28 +168,64 @@ fn place(
     // Centre-line travel alone gives no steps on an in-place turn.
     // Include the outer boot's arc and bound both yaw and side travel.
     let lateral = (Quat::from_rotation_y(-yaw) * at(1.)).x.abs();
-    let intervals = intervals(length, turn, lateral);
+    // A quarter turn into an open seat already advances the outer
+    // shoe. Counting both arcs here would add a shuffle between
+    // opening the inside foot and stepping through.
+    let intervals = if matches!(base, Base::ChairTurn) {
+        (length / 0.40)
+            .max(lateral / 0.30)
+            .max(turn.abs() / 1.18)
+            .ceil()
+            .max(1.)
+    } else {
+        intervals(length, turn, lateral)
+    };
     let in_place = matches!(base, Base::Open) && length <= f32::EPSILON;
+    // The start and end tangent both matter on a turn into a seat.
+    // Leave room for the planted foot through the middle of the arc.
+    let lateral = if matches!(base, Base::SeatApproach) {
+        let end = at(1.);
+        let across = |angle| (Quat::from_rotation_y(angle - yaw) * end).x.abs();
+        lateral.max(across(turn)).max(across(0.5 * turn))
+    } else {
+        lateral
+    };
     let spread = if in_place {
         0.012 * (turn.abs() / intervals).min(1.)
     } else {
-        ((0.074 * turn.abs() + 0.51 * lateral) / intervals).min(0.099)
+        let limit = if matches!(base, Base::SeatApproach) {
+            0.115
+        } else {
+            0.099
+        };
+        ((0.074 * turn.abs() + 0.51 * lateral) / intervals).min(limit)
     };
     let turned = pivot(progress);
     // The first and last swings cover a half stride. Divide time by
     // distance, easing the root more than the transferring foot.
-    // A short approach followed immediately by another turn gives
-    // the outer foot little time to settle. Keep the beats nearly
-    // even and share more of each handoff between the two feet.
-    let (phase, hold) = if matches!(base, Base::SeatApproach | Base::ChairTurn) {
-        ((progress * 0.86 + step * 0.14) * intervals, 0.20)
-    } else {
-        (beats(progress, intervals), 0.055)
+    let (phase, hold) = match base {
+        Base::ChairTurn => (progress * intervals, 0.15),
+        Base::SeatApproach => (progress * intervals, 0.20),
+        _ => (beats(progress, intervals), 0.055),
     };
     let beat = phase.round();
     let start = (beat - 0.5).max(0.);
     let duration = (beat + 0.5).min(intervals) - start;
-    let u = ease(((phase - start) / duration - hold) / (1. - 2. * hold));
+    // Keep double support between steps. At a fixed seat the first
+    // lift and the last landing already border a stationary stance.
+    let edge = if matches!(base, Base::SeatApproach) {
+        0.
+    } else {
+        hold
+    };
+    let before = if beat == 0. { edge } else { hold };
+    let after = if beat == intervals { edge } else { hold };
+    let swing = ((phase - start) / duration - before) / (1. - before - after);
+    let u = if matches!(base, Base::ChairTurn | Base::SeatApproach) {
+        pivot(swing)
+    } else {
+        ease(swing)
+    };
     let to_local = Quat::from_rotation_y(-pose.root_yaw);
     // Lead with the outside foot when stepping sideways.
     let side = (Quat::from_rotation_y(turn - yaw) * at(1. / intervals)).x;
@@ -236,30 +263,44 @@ fn place(
         let ankle = footing::bind_ankle(right);
         // Arrive from the walking stance and widen only the shoe being
         // transferred. A confined turn starts and ends on the tray.
-        let width = match base {
-            Base::Tray | Base::ChairTurn => 0.,
-            Base::Aisle | Base::Open | Base::SeatApproach | Base::Edge { .. } => {
-                (footing::half_width(0., 0.) - ankle.x.abs()) * (1. - phase)
-                    + spread * (5. * phase * (1. - phase)).min(1.)
-            }
+        let foot = |phase: f32| {
+            let width = match base {
+                Base::Tray => 0.,
+                // Open a little space beside the planted shoe. Both
+                // feet finish at the bind width before the squat.
+                Base::ChairTurn => 0.022 * (4. * phase * (1. - phase)),
+                Base::Aisle | Base::Open | Base::SeatApproach | Base::Edge { .. } => {
+                    (footing::half_width(0., 0.) - ankle.x.abs()) * (1. - phase)
+                        + spread * (5. * phase * (1. - phase)).min(1.)
+                }
+            };
+            ankle + Vec3::X * sign * width
         };
-        let foot = ankle + Vec3::X * sign * width;
-        let swivel = Quat::from_rotation_y(twist);
-        let mut local = local + swivel * foot - ankle;
-        if matches!(base, Base::Open | Base::SeatApproach | Base::ChairTurn) {
-            // With no edge to clear, rotate about the heel in room
-            // space. The ankle can arc over it as the toe opens.
-            let heel = footing::Rocker::contact_marks()[0];
-            local +=
-                swivel * heel - Quat::from_rotation_y(pose.foot_yaw[usize::from(right)]) * heel;
-        }
+        // Transfer between two heel marks in the room. On the way
+        // round a fixed seat, sweeping the changing stance width in
+        // an arc can take the inside shoe through the planted one.
+        let heel = if matches!(base, Base::Open | Base::SeatApproach | Base::ChairTurn) {
+            footing::Rocker::contact_marks()[0]
+        } else {
+            Vec3::ZERO
+        };
+        let mark = |t: f32| Quat::from_rotation_y(turn * (t - turned)) * (foot(t) + heel);
+        let pivot = if matches!(base, Base::SeatApproach) && right == swing_right {
+            let a = (beat - 1.).max(0.) / intervals;
+            let b = (beat + 1.).min(intervals) / intervals;
+            mark(a).lerp(mark(b), u)
+        } else {
+            mark(phase)
+        };
+        let mut local =
+            local + pivot - ankle - Quat::from_rotation_y(pose.foot_yaw[usize::from(right)]) * heel;
         if let Base::Edge { near, far } = base {
             // Both the ankle and its landing are fixed in room space. Test
             // against the edge at the landing time, not the moving pelvis.
             let q = Quat::from_rotation_y(yaw - pose.root_yaw);
             let z = (Quat::from_rotation_y(-yaw) * landing
-                + Quat::from_rotation_y(turn * (phase - 1.)) * foot)
-                .z;
+                + Quat::from_rotation_y(turn * (phase - 1.)) * foot(phase))
+            .z;
             let inside = ease((phase - 0.40) / 0.35);
             let edge = far + (near - far) * inside;
             let pad = 0.220;

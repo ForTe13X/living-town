@@ -94,7 +94,7 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn("--include-ignored", focus_steps(["bevy_client::swath"])[0].cmd)
 
     def test_windows_workspace_limits_links_independently_of_simulation_workers(self):
-        workspace = next(s for s in plan(2, True) if s.step_id == "workspace")
+        workspace = next(s for s in plan(0, True) if s.step_id == "workspace")
         for count in (1, 2, 3, 4, 10, 16):
             env = {"CARGO_BUILD_JOBS": str(count), "RAYON_NUM_THREADS": "12", "RUST_TEST_THREADS": "8"}
             child = workspace.child_env(env, windows=True)
@@ -222,8 +222,21 @@ class SelectionTest(unittest.TestCase):
         for line in (lines[0].replace("true", "false"), lines[0].replace("unit=bytes", "unit=KB")):
             result = sl_pipeline.evaluate_regression_floors(sl_pipeline.parse_qa_metrics(line))
             self.assertEqual(result["failed_count"], 1)
-        tags = [s.metric_tag for s in plan(2, True) if s.metric_tag]
-        self.assertEqual(tags, ["QA_T2_METRIC", "QA_T1_METRIC"])
+        for workspace in (False, True):
+            tagged = [s for s in plan(2, workspace) if s.metric_tag]
+            self.assertEqual([s.metric_tag for s in tagged], ["QA_T1_METRIC", "QA_T2_METRIC"])
+            client, timing = tagged
+            self.assertNotIn("--release", client.cmd)
+            self.assertIn("--release", timing.cmd)
+            self.assertIn("qa_tier2_polyglot_roofline", timing.cmd)
+            if workspace:
+                self.assertEqual(client.step_id, "workspace")
+                self.assertNotIn("--show-output", client.cmd)
+                for windows in (True, False):
+                    env = client.child_env({}, windows=windows)
+                    self.assertEqual(env["SL_QA_WORKSPACE_METRICS"], "1")
+            else:
+                self.assertIn("--show-output", client.cmd)
 
     def test_python_discovery_requires_executed_tests(self):
         steps = [s for s in plan(2, True) if "-m" in s.cmd and "unittest" in s.cmd]

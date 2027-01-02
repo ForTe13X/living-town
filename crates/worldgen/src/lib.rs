@@ -3,6 +3,14 @@
 //! Generation is independent of chunk load order. The supported play area spans
 //! `-WORLD_LIMIT..=WORLD_LIMIT` on each axis, with no special seam at the origin.
 
+// Unit and integration tests use one read-only generator per seed and
+// version within each test binary. Production has no fixture cache.
+#[cfg(test)]
+extern crate self as worldgen;
+#[cfg(test)]
+#[path = "../tests/support/surveys.rs"]
+mod surveys;
+
 pub mod biopic_legend;
 pub mod building_genome;
 mod cellar;

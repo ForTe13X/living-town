@@ -183,6 +183,7 @@ fn fit_district(world: &RegionalWorld, district: &UrbanDistrict) -> Option<BusLo
     // Overlapping circuit candidates can traverse the same kerb in
     // the same direction. The lane index belongs to this candidate.
     let mut kerbs = FxHashMap::default();
+    let mut frontage = Frontage::default();
     let mut ground_cache = FxHashMap::default();
     let mut ground = |p| {
         *ground_cache.entry(p).or_insert_with(|| {
@@ -206,9 +207,9 @@ fn fit_district(world: &RegionalWorld, district: &UrbanDistrict) -> Option<BusLo
                         .enumerate()
                         .filter_map(|(i, &p)| {
                             let forward = circuit.straight_berth(i)?;
-                            let berth = (*kerbs
-                                .entry((p, forward))
-                                .or_insert_with(|| fit_berth(world, district, p, i, forward)))?;
+                            let berth = (*kerbs.entry((p, forward)).or_insert_with(|| {
+                                frontage.berth(world, district, p, i, forward)
+                            }))?;
                             Some(Berth {
                                 lane_index: i,
                                 ..berth
@@ -273,70 +274,96 @@ fn street_corners(district: &UrbanDistrict) -> Option<[[Point; 4]; 3]> {
     ])
 }
 
-fn fit_berth(
-    world: &RegionalWorld,
-    district: &UrbanDistrict,
-    base: Point,
-    lane_index: usize,
-    forward: [i32; 2],
-) -> Option<Berth> {
-    let side = right(forward);
-    let boarding = shift(shift(base, forward, 3), side, 4);
-    let datum = grade(world, boarding)?;
-    // Keep both existing rows clear through the full boarding and walking frontage.
-    for along in -4..=4 {
-        for depth in 0..=1 {
-            let p = shift(shift(boarding, forward, along), side, depth);
-            let tile = world.tile(p);
-            if district.tile(p) != Some(TractTile::Sidewalk)
-                || tile.terrain != Terrain::Pavement
-                || tile.feature.is_some()
-                || world.urban_crossing_at(p).is_some()
-                || world.ground_detail_blocks_at(p)
-                || grade(world, p)?.abs_diff(datum) > 1
-            {
-                return None;
+/// Consecutive candidate stops share sixteen of the eighteen pavement
+/// samples. Keep the clear grade (or the obstruction) at this fitting
+/// stage, not the verdict relative to any one bus or shelter.
+#[derive(Default)]
+struct Frontage {
+    walk: FxHashMap<Point, Option<u16>>,
+    fixture: FxHashMap<Point, Option<u16>>,
+}
+
+impl Frontage {
+    fn berth(
+        &mut self,
+        world: &RegionalWorld,
+        district: &UrbanDistrict,
+        base: Point,
+        lane_index: usize,
+        forward: [i32; 2],
+    ) -> Option<Berth> {
+        let side = right(forward);
+        let boarding = shift(shift(base, forward, 3), side, 4);
+        let mut walk = |p| {
+            *self.walk.entry(p).or_insert_with(|| {
+                if district.tile(p) != Some(TractTile::Sidewalk) {
+                    return None;
+                }
+                let tile = world.tile(p);
+                if tile.terrain != Terrain::Pavement
+                    || tile.feature.is_some()
+                    || world.urban_crossing_at(p).is_some()
+                    || world.ground_detail_blocks_at(p)
+                {
+                    return None;
+                }
+                grade(world, p)
+            })
+        };
+        let datum = walk(boarding)?;
+        // Keep both existing rows clear through the full boarding and walking frontage.
+        for along in -4..=4 {
+            for depth in 0..=1 {
+                let p = shift(shift(boarding, forward, along), side, depth);
+                if walk(p)?.abs_diff(datum) > 1 {
+                    return None;
+                }
             }
         }
-    }
-    let pole = [-3, 3, -4, 4, -2, 2].into_iter().find_map(|along| {
-        let p = shift(shift(boarding, forward, along), side, 2);
-        (fixture_ground(world, district, p)
-            && grade(world, p)?.abs_diff(datum) <= 1
-            && world
-                .urban_verges
-                .intersecting(&BTreeSet::from([p]))
-                .is_empty())
-        .then_some(p)
-    })?;
-    let shelter = [0, -2, 2, -4, 4].into_iter().find_map(|along| {
-        let center = shift(shift(boarding, forward, along), side, 2);
-        let pad = std::array::from_fn(|i| {
-            shift(
-                shift(center, forward, (i % 3) as i32 - 1),
-                side,
-                (i / 3) as i32,
-            )
+        let mut fixture = |p| {
+            *self.fixture.entry(p).or_insert_with(|| {
+                fixture_ground(world, district, p)
+                    .then(|| grade(world, p))
+                    .flatten()
+            })
+        };
+        let pole = [-3, 3, -4, 4, -2, 2].into_iter().find_map(|along| {
+            let p = shift(shift(boarding, forward, along), side, 2);
+            (fixture(p)?.abs_diff(datum) <= 1
+                && world
+                    .urban_verges
+                    .intersecting(&BTreeSet::from([p]))
+                    .is_empty())
+            .then_some(p)
+        })?;
+        let shelter = [0, -2, 2, -4, 4].into_iter().find_map(|along| {
+            let center = shift(shift(boarding, forward, along), side, 2);
+            let pad = std::array::from_fn(|i| {
+                shift(
+                    shift(center, forward, (i % 3) as i32 - 1),
+                    side,
+                    (i / 3) as i32,
+                )
+            });
+            (pad.iter().all(|&p| p != pole && fixture(p) == Some(datum))
+                && world
+                    .urban_verges
+                    .intersecting(&pad.into_iter().collect())
+                    .is_empty())
+            .then_some(BusShelter {
+                center,
+                forward: neg(side),
+                pad,
+            })
         });
-        (pad.iter().all(|&p| {
-            p != pole && fixture_ground(world, district, p) && grade(world, p) == Some(datum)
-        }) && world
-            .urban_verges
-            .intersecting(&pad.into_iter().collect())
-            .is_empty())
-        .then_some(BusShelter {
-            center,
-            forward: neg(side),
-            pad,
+        Some(Berth {
+            boarding,
+            lane_index,
+            forward,
+            pole,
+            shelter,
         })
-    });
-    Some(Berth {
-        boarding,
-        lane_index,
-        forward,
-        pole,
-        shelter,
-    })
+    }
 }
 
 fn fixture_ground(world: &RegionalWorld, district: &UrbanDistrict, p: Point) -> bool {
@@ -520,7 +547,7 @@ fn stop_pair(berths: &[Berth], walks: &[(Entrance, Walk)], length: usize) -> Opt
 }
 
 fn grade(world: &RegionalWorld, p: Point) -> Option<u16> {
-    world.atlas().sample(p).map(|s| s.elevation_m)
+    world.atlas().elevation_at(p)
 }
 
 fn heading(a: Point, b: Point) -> [i32; 2] {

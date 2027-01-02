@@ -218,6 +218,18 @@ fn step(surface: Surface, index: u8) -> Take {
     take(STEPS, STEP, slot)
 }
 
+/// The ceramic contact is also useful on its own. These millisecond
+/// boundaries fall in the silent handles of the edited 24 kHz source.
+fn care(ms: std::ops::Range<usize>) -> Take {
+    const BYTES_PER_MS: usize = 24 * 2;
+    const BANK: &[u8; WAV + BYTES_PER_MS * 6000] =
+        include_bytes!("../../../../assets/foley/care.wav");
+    Take(&BANK[WAV + ms.start * BYTES_PER_MS..WAV + ms.end * BYTES_PER_MS])
+}
+
+const FIELD_FRAMES: usize = 16_320;
+const WILDLIFE: &[u8; WAV + 2 * FIELD_FRAMES * 2 * super::Wildlife::ALL.len()] =
+    include_bytes!("../../../../assets/foley/wildlife.wav");
 const FRAMES: usize = 13_440;
 const WATER: &[u8; WAV + 2 * FRAMES * super::Wash::ALL.len()] =
     include_bytes!("../../../../assets/foley/bathroom.wav");
@@ -293,6 +305,17 @@ pub(super) fn recording(cue: Cue) -> Option<Take> {
         Cue::Ambience(kind, section) => kind.section(section),
         Cue::Open | Cue::Close => take(DOORS, DOOR, usize::from(cue == Cue::Close)),
         Cue::Wash(part) => take(WATER, FRAMES, part as usize),
+        Cue::Sip => care(0..750),
+        Cue::MugSip => care(0..1000),
+        Cue::Stoneware => care(750..1000),
+        Cue::BrushTeeth => care(1000..2000),
+        Cue::SoapLatherBubbles => care(2000..3000),
+        Cue::ToiletFlush => care(3000..6000),
+        Cue::Wildlife(action, other) => take(
+            WILDLIFE,
+            FIELD_FRAMES,
+            2 * action as usize + usize::from(other),
+        ),
         Cue::Bedding(part) => take(BED, FRAMES, part as usize),
         Cue::Kitchen(part) => take(KITCHEN, FRAMES, part as usize),
         Cue::PanSizzle => take(KITCHEN, FRAMES, super::Kitchen::FryB as usize),

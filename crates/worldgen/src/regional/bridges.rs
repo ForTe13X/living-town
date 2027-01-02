@@ -276,7 +276,7 @@ fn cross(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Terrain, regional::RegionalWorld};
+    use crate::Terrain;
 
     #[test]
     fn diagonal_span_stays_identical_in_adjacent_signed_chunks() {
@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn road_survey_crossings_have_vector_decks_and_unchanged_bridge_tiles() {
         for seed in [731, 20261117] {
-            let world = RegionalWorld::new(seed).unwrap();
+            let world = crate::surveys::current(seed);
             let crossing = world.survey_route().unwrap().bridge.unwrap();
             assert_eq!(world.tile(crossing).terrain, Terrain::Bridge);
             assert!(

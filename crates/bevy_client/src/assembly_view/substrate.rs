@@ -1160,7 +1160,7 @@ var<private> previous_view_uniforms: View;
 
         // 3. Compile `grass_wind.wesl` in BOTH Forward and PREPASS_PIPELINE modes.
         let grass_stub = r#"
-import package::shaders::sward::blade_motion;
+import package::shaders::sward::{blade_motion, shoe_load, flatten_blade};
 struct ViewStub { world_position: vec3<f32>, clip_from_view: mat4x4<f32>, view_from_world: mat4x4<f32> };
 var<private> previous_view_uniforms: ViewStub;
 var<private> view: ViewStub;

@@ -1760,6 +1760,7 @@ fn countryside_macro_v2(
 }
 
 /// Continuous quintic-interpolated value noise in `[0.0, 1.0]`.
+#[inline]
 fn smooth_noise_01(seed: u64, salt: u64, point: Point, scale: i32) -> f64 {
     let scale = scale.max(1);
     let gx = point.x.div_euclid(scale);
